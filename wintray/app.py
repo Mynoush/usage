@@ -802,13 +802,22 @@ html.horizontal-layout .wrap {
   align-items: stretch !important;
   gap: 14px !important;
 }
-html.horizontal-layout .card,
-html.horizontal-layout .footer {
-  flex: 1 1 0 !important;
-  min-width: 0 !important;
-  min-height: 0 !important;
-  display: flex !important;
-  flex-direction: column !important;
+html.horizontal-layout .card[hidden],
+html.horizontal-layout .footer[hidden],
+html.horizontal-layout .hide-codex [data-card="codex"],
+html.horizontal-layout .hide-claude [data-card="claude"],
+html.horizontal-layout .hide-agy [data-card="agy"],
+html.horizontal-layout .hide-grok [data-card="grok"],
+html.horizontal-layout .hide-muse [data-card="muse"] {
+  display: none !important;
+}
+html.horizontal-layout .card:not([hidden]),
+html.horizontal-layout .footer:not([hidden]) {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
 }
 html.horizontal-layout .footer .actions {
   margin-top: auto !important;
@@ -1510,8 +1519,12 @@ class _WindowsTrayController:
     def _effective_panel_width(self, work_area: tuple[int, int, int, int] | None) -> int:
         if not self.horizontal_layout:
             return PANEL_WIDTH
-        count = max(1, len(self.detached_manager.visible_card_ids()))
-        desired = max(PANEL_WIDTH, count * 310 + 32)
+        cards = self.detached_manager.visible_card_ids()
+        if not cards:
+            return PANEL_WIDTH
+        weights = {"projects": 360, "footer": 280}
+        desired = sum(weights.get(card_id, 275) for card_id in cards) + 14 * max(0, len(cards) - 1) + 32
+        desired = max(PANEL_WIDTH, desired)
         if work_area is not None:
             max_width = max(PANEL_WIDTH, int(work_area[2] - work_area[0] - 32))
             return min(max_width, desired)

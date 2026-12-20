@@ -177,19 +177,22 @@ def _apply_desktop_widget_style(native: Any) -> None:
         _user32.SetWindowPos(hwnd, hwnd_bottom, 0, 0, 0, 0, swp_flags)
     except Exception:
         logger.debug("Unable to apply desktop widget window style", exc_info=True)
-    # Clip everything outside cards in hardware using TransparencyKey (no DWM backdrop rectangle)
-    try:
-        drawing = importlib.import_module("System.Drawing")
-        key_color = drawing.Color.FromArgb(1, 2, 3)
-        native.BackColor = key_color
-        native.TransparencyKey = key_color
-    except Exception:
-        logger.debug("Unable to set TransparencyKey", exc_info=True)
+    # Native WebView2 per-pixel transparency (avoid TransparencyKey, which breaks mouse hit-testing)
     try:
         dwmapi = ctypes.windll.dwmapi
+
+        class _Margins(ctypes.Structure):
+            _fields_ = [
+                ("left", ctypes.c_int),
+                ("right", ctypes.c_int),
+                ("top", ctypes.c_int),
+                ("bottom", ctypes.c_int),
+            ]
+
         dwmapi.DwmSetWindowAttribute(hwnd, 38, ctypes.byref(ctypes.c_int(1)), 4)  # DWMSBT_NONE
         dwmapi.DwmSetWindowAttribute(hwnd, 2, ctypes.byref(ctypes.c_int(1)), 4)   # DWMNCRP_DISABLED
         dwmapi.DwmSetWindowAttribute(hwnd, 34, ctypes.byref(ctypes.c_uint(0xFFFFFFFE)), 4)  # DWMWA_BORDER_COLOR = NONE
+        dwmapi.DwmExtendFrameIntoClientArea(hwnd, ctypes.byref(_Margins(-1, -1, -1, -1)))
     except Exception:
         logger.debug("Unable to clear outer DWM frame", exc_info=True)
 

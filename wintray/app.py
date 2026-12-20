@@ -582,8 +582,8 @@ document.addEventListener('pointerdown', function(event) {
 // Keep the native drag target deliberately small so it remains distinct from
 // normal panel interaction, paired with a lock/unlock toggle button.
 document.addEventListener('DOMContentLoaded', function() {
-  var lockedSvg = '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>';
-  var unlockedSvg = '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 7.8-1.2"/></svg>';
+  var lockedSvg = '<svg viewBox="0 0 24 24" width="10" height="10" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>';
+  var unlockedSvg = '<svg viewBox="0 0 24 24" width="10" height="10" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 7.8-1.2"/></svg>';
 
   var handle = document.createElement('div');
   handle.className = 'usage-window-drag-handle';
@@ -659,34 +659,33 @@ document.addEventListener('DOMContentLoaded', function() {
 }
 .usage-window-lock-btn {
   position: fixed;
-  top: 4px;
-  left: calc(50% + 36px);
+  top: 6px;
+  left: calc(50% + 34px);
   z-index: 2147483647;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 18px;
-  height: 18px;
+  width: 14px;
+  height: 14px;
   padding: 0;
-  border: 1px solid rgba(234, 235, 238, 0.16);
+  border: none;
   border-radius: 99px;
-  background: rgba(12, 18, 26, 0.62);
-  color: rgba(234, 235, 238, 0.72);
+  background: transparent;
+  color: rgba(180, 188, 198, 0.78);
   cursor: pointer;
-  opacity: .68;
-  transition: opacity .15s ease, background .15s ease, border-color .15s ease, color .15s ease;
+  opacity: .26;
+  transition: opacity .15s ease, background .15s ease, color .15s ease;
 }
 .usage-window-lock-btn:hover {
-  opacity: 1;
-  background: rgba(122, 162, 190, 0.28);
-  border-color: rgba(122, 162, 190, 0.52);
+  opacity: .92;
+  background: rgba(255, 255, 255, 0.08);
   color: #ffffff;
 }
 .usage-window-lock-btn.is-locked {
-  opacity: .95;
-  background: rgba(122, 162, 190, 0.30);
-  border-color: rgba(122, 162, 190, 0.64);
-  color: #dcebf7;
+  opacity: .36;
+  background: transparent;
+  border: none;
+  color: rgba(180, 188, 198, 0.85);
 }
 .usage-window-lock-btn:focus-visible {
   outline: 2px solid rgb(122, 162, 190);

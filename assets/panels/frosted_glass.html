@@ -836,6 +836,14 @@
     html.compact-cards body .brand .switch[data-action="switch"] { height: 22px; }
 
     /* Horizontal dock layout */
+    html.horizontal-layout.hide-codex .card[data-card="codex"],
+    html.horizontal-layout.hide-claude .card[data-card="claude"],
+    html.horizontal-layout.hide-agy .card[data-card="agy"],
+    html.horizontal-layout.hide-grok .card[data-card="grok"],
+    html.horizontal-layout.hide-muse .card[data-card="muse"] {
+      display: none !important;
+    }
+
     html.horizontal-layout .wrap {
       flex-direction: row;
       align-items: stretch;
@@ -950,9 +958,19 @@
 
     html.horizontal-layout .footer .action {
       white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
       min-height: 32px;
       padding: 6px 10px;
       font-size: 12px;
+    }
+
+    html.horizontal-layout .footer .action.primary {
+      flex: 1.35 1 auto;
+    }
+
+    html.horizontal-layout .footer .action:not(.primary) {
+      flex: 0.85 1 auto;
     }
 
     html.horizontal-layout .footer .attribution {

@@ -804,11 +804,11 @@ html.horizontal-layout .wrap {
 }
 html.horizontal-layout .card[hidden],
 html.horizontal-layout .footer[hidden],
-html.horizontal-layout .hide-codex [data-card="codex"],
-html.horizontal-layout .hide-claude [data-card="claude"],
-html.horizontal-layout .hide-agy [data-card="agy"],
-html.horizontal-layout .hide-grok [data-card="grok"],
-html.horizontal-layout .hide-muse [data-card="muse"] {
+html.horizontal-layout.hide-codex .card[data-card="codex"],
+html.horizontal-layout.hide-claude .card[data-card="claude"],
+html.horizontal-layout.hide-agy .card[data-card="agy"],
+html.horizontal-layout.hide-grok .card[data-card="grok"],
+html.horizontal-layout.hide-muse .card[data-card="muse"] {
   display: none !important;
 }
 html.horizontal-layout .card:not([hidden]),

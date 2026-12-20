@@ -803,7 +803,9 @@
     "report_persona_morning": "上午",
     "report_persona_afternoon": "下午",
     "report_persona_evening": "晚上",
-    "panel_frosted_glass": "Frosted Glass (HA)"
+    "panel_frosted_glass": "Frosted Glass (HA)",
+    "horizontal_layout_menu": "Horizontal Layout",
+    "detached_cards_menu": "Individual Card Windows"
   },
   "en": {
     "report_title_tools_top": "{tool} leads with {pct}% of tokens",
@@ -1609,7 +1611,9 @@
     "report_persona_morning": "in the morning",
     "report_persona_afternoon": "in the afternoon",
     "report_persona_evening": "in the evening",
-    "panel_frosted_glass": "Frosted Glass (HA)"
+    "panel_frosted_glass": "Frosted Glass (HA)",
+    "horizontal_layout_menu": "Horizontal Layout",
+    "detached_cards_menu": "Individual Card Windows"
   },
   "zh-CN": {
     "report_title_tools_top": "{tool} 用得最多，占 {pct}%",
@@ -2415,7 +2419,9 @@
     "report_persona_morning": "上午",
     "report_persona_afternoon": "下午",
     "report_persona_evening": "晚上",
-    "panel_frosted_glass": "Frosted Glass (HA)"
+    "panel_frosted_glass": "Frosted Glass (HA)",
+    "horizontal_layout_menu": "Horizontal Layout",
+    "detached_cards_menu": "Individual Card Windows"
   },
   "ja": {
     "report_title_tools_top": "{tool} が最多で {pct}%",
@@ -3221,7 +3227,9 @@
     "report_persona_morning": "午前",
     "report_persona_afternoon": "午後",
     "report_persona_evening": "夜",
-    "panel_frosted_glass": "Frosted Glass (HA)"
+    "panel_frosted_glass": "Frosted Glass (HA)",
+    "horizontal_layout_menu": "Horizontal Layout",
+    "detached_cards_menu": "Individual Card Windows"
   },
   "ko": {
     "report_title_tools_top": "{tool} 사용량이 {pct}%로 가장 많음",
@@ -4027,6 +4035,8 @@
     "report_persona_morning": "오전",
     "report_persona_afternoon": "오후",
     "report_persona_evening": "저녁",
-    "panel_frosted_glass": "Frosted Glass (HA)"
+    "panel_frosted_glass": "Frosted Glass (HA)",
+    "horizontal_layout_menu": "Horizontal Layout",
+    "detached_cards_menu": "Individual Card Windows"
   }
 }

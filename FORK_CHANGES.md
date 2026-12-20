@@ -29,9 +29,11 @@ This fork tracks [`aqua5230/usage`](https://github.com/aqua5230/usage) on `main`
 ### 6. Default 7-day Project Usage range
 - **`assets/panels/panel_core.js`**: Changes initial `projectRange` from `"1d"` to `"7d"`.
 
-## Planned next steps
-- Horizontal layout option (cards side-by-side instead of stacked vertically).
-- Option to detach individual cards as independent floating windows.
+### 7. Horizontal layout & individual floating card windows
+- **`wintray/prefs.py`**: Persists `usage.horizontalLayout`, `usage.detachedCards`, and per-card `usage.cardPositions`.
+- **`wintray/menu.py`** & **`i18n.json`**: Adds **Horizontal Layout** and **Individual Card Windows** toggles to both the tray right-click menu and the panel Settings menu.
+- **`wintray/detached_cards.py`**: Manages an independent, frameless, bottom-most WebView2 window per visible card (`claude`, `agy`, `projects`, `footer`, etc.), each with its own saved position and independent lock state (`usage.windowLocked.<card_id>`).
+- **`wintray/app.py`**: Applies `html.horizontal-layout` (side-by-side flex row with dynamic window width) and coordinates live state broadcasts, theme reloads, and visibility toggles across detached windows.
 
 ## Syncing with upstream (`aqua5230/usage`)
 

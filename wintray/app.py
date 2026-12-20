@@ -149,14 +149,16 @@ if os.name == "nt":
     _kernel32.CloseHandle.restype = wintypes.BOOL
 
 
-def _apply_desktop_widget_style(native: Any) -> None:
+def _apply_desktop_widget_style(native: Any, *, set_show_in_taskbar: bool = True) -> None:
     """Keep the panel as a bottom-most tool window (no Alt+Tab / taskbar button)."""
     if os.name != "nt" or _user32 is None or native is None:
         return
-    try:
-        native.ShowInTaskbar = False
-    except Exception:
-        pass
+    if set_show_in_taskbar:
+        try:
+            if getattr(native, "ShowInTaskbar", False):
+                native.ShowInTaskbar = False
+        except Exception:
+            pass
     try:
         hwnd = int(native.Handle.ToInt64())
     except Exception:
@@ -540,13 +542,91 @@ JS_SHIM = (
   });
 })();
 
-// Keep the window position lock persisted across restarts.
-window.__usageWindowLocked = (function() {
+// Isolate a single card before first paint when opened as a detached window.
+(function() {
+  var cardParam = null;
   try {
-    return localStorage.getItem('usage.windowLocked') === '1';
-  } catch (e) {
-    return false;
+    var hash = window.location.hash || '';
+    var match = hash.match(/(?:^#|&)card=([a-z0-9_-]+)/i);
+    if (match) {
+      cardParam = match[1];
+    } else {
+      cardParam = new URLSearchParams(window.location.search).get('card');
+    }
+  } catch (e) {}
+  if (!cardParam || !/^[a-z0-9_-]+$/i.test(cardParam)) return;
+  window.__usageCardId = cardParam;
+  var selector = cardParam === 'footer' ? '.footer' : '[data-card="' + cardParam + '"]';
+  var style = document.createElement('style');
+  style.id = 'usage-detached-style';
+  style.textContent =
+    'html, body { height: auto !important; min-height: 0 !important; overflow: hidden !important; background: transparent !important; }' +
+    '.wrap { height: auto !important; min-height: 0 !important; display: block !important; background: transparent !important; box-shadow: none !important; }' +
+    '.wrap > :not(' + selector + ') { display: none !important; }' +
+    'html.horizontal-layout .wrap { display: block !important; }';
+  (document.head || document.documentElement).appendChild(style);
+  document.documentElement.classList.remove('horizontal-layout');
+
+  var lastReportedHeight = 0;
+  var heightTimer = null;
+  function postCardHeight() {
+    heightTimer = null;
+    var el = document.querySelector(selector);
+    if (!el) return;
+    var rect = el.getBoundingClientRect();
+    if (!rect || rect.height <= 0) return;
+    var cs = window.getComputedStyle(document.body);
+    var pt = parseFloat(cs.paddingTop) || 0;
+    var pb = parseFloat(cs.paddingBottom) || 0;
+    var h = Math.ceil(rect.height + pt + pb + 2);
+    if (h < 48 || h === lastReportedHeight) return;
+    lastReportedHeight = h;
+    var bridge = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.usage;
+    if (bridge && typeof bridge.postMessage === 'function') {
+      bridge.postMessage(JSON.stringify({
+        action: 'detached_card_height',
+        card_id: cardParam,
+        height: h
+      }));
+    }
   }
+  window.__usageScheduleCardHeight = function() {
+    if (heightTimer !== null) return;
+    heightTimer = window.setTimeout(postCardHeight, 40);
+  };
+  document.addEventListener('DOMContentLoaded', function() {
+    if (typeof window.usageApplyState === 'function' && !window.usageApplyState.__usageDetachedWrapped) {
+      var origApply = window.usageApplyState;
+      var wrapped = function() {
+        var result = origApply.apply(this, arguments);
+        lastReportedHeight = 0;
+        window.__usageScheduleCardHeight();
+        return result;
+      };
+      wrapped.__usageDetachedWrapped = true;
+      window.usageApplyState = wrapped;
+    }
+    window.__usageScheduleCardHeight();
+    var el = document.querySelector(selector);
+    if (el && typeof ResizeObserver === 'function') {
+      var ro = new ResizeObserver(function() {
+        window.__usageScheduleCardHeight();
+      });
+      ro.observe(el);
+    }
+    window.setTimeout(function() {
+      lastReportedHeight = 0;
+      postCardHeight();
+    }, 200);
+    window.setTimeout(function() {
+      lastReportedHeight = 0;
+      postCardHeight();
+    }, 600);
+  });
+  window.addEventListener('pywebviewready', function() {
+    lastReportedHeight = 0;
+    window.__usageScheduleCardHeight();
+  });
 })();
 
 // Keep the window position lock persisted across restarts (per card when detached).
@@ -710,6 +790,12 @@ document.addEventListener('DOMContentLoaded', function() {
   outline: 2px solid rgb(122, 162, 190);
   outline-offset: 2px;
   opacity: 1;
+}
+html.horizontal-layout,
+html.horizontal-layout body,
+html.horizontal-layout .wrap {
+  background: transparent !important;
+  box-shadow: none !important;
 }
 html.horizontal-layout .wrap {
   flex-direction: row !important;
@@ -1378,26 +1464,48 @@ class _WindowsTrayController:
             if self.horizontal_layout:
                 self._apply_horizontal_layout_class()
             if self.detached_cards:
-                threading.Thread(
-                    target=self.detached_manager.open_all,
-                    args=(self._last_injected_state,),
-                    daemon=True,
-                ).start()
+                encoded = self._last_injected_state
+
+                def _start_detached() -> None:
+                    if self.window is not None:
+                        _apply_desktop_widget_style(self.window.native)
+                        try:
+                            self.window.hide()
+                        except Exception:
+                            pass
+                    self.detached_manager.open_all(encoded)
+
+                self._dispatch_window_mutation(_start_detached)
+                self.inject_state(force=True)
+                self.refresh()
             else:
                 threading.Thread(target=self._activate_panel, daemon=True).start()
         elif self.visible and not self.stopping.is_set() and self.horizontal_layout:
             self._apply_horizontal_layout_class()
 
+    def _exec_js_async(self, script: str) -> None:
+        if self.window is None or self.stopping.is_set():
+            return
+
+        def run() -> None:
+            try:
+                native = self.window.native if self.window is not None else None
+                browser = getattr(native, "browser", None)
+                webview = getattr(browser, "webview", None)
+                if webview is not None:
+                    webview.ExecuteScriptAsync(script)
+            except Exception:
+                logger.debug("Unable to execute async script on main panel", exc_info=True)
+
+        self._dispatch_window_mutation(run)
+
     def _apply_horizontal_layout_class(self) -> None:
         if self.window is None:
             return
         flag = "true" if self.horizontal_layout else "false"
-        try:
-            self.window.evaluate_js(
-                f"document.documentElement.classList.toggle('horizontal-layout', {flag});"
-            )
-        except Exception:
-            logger.debug("Unable to toggle horizontal layout class", exc_info=True)
+        self._exec_js_async(
+            f"document.documentElement.classList.toggle('horizontal-layout', {flag});"
+        )
 
     def _effective_panel_width(self, work_area: tuple[int, int, int, int] | None) -> int:
         if not self.horizontal_layout:
@@ -1856,6 +1964,7 @@ class _WindowsTrayController:
             if tuple(int(round(value)) for value in current_geometry) == target_geometry:
                 self._positioned_this_show = True
                 self._remember_placement(position, placement_scale)
+                _apply_desktop_widget_style(self.window.native)
                 self.panel_picker.reposition()
                 return
         geometry_applied = (not self._positioned_this_show or self.panel_picker.is_open) and (
@@ -1869,6 +1978,7 @@ class _WindowsTrayController:
             self.window.move(int(round(x * ratio)), int(round(y * ratio)))
         self._positioned_this_show = True
         self._remember_placement(position, placement_scale)
+        _apply_desktop_widget_style(self.window.native)
         self.panel_picker.reposition()
 
     def _remember_placement(self, position: tuple[int, int], scale: float) -> None:
@@ -2052,7 +2162,7 @@ class _WindowsTrayController:
             if queued:
                 self._refresh_queued = True
         try:
-            if self.visible:
+            if self.visible or self.detached_manager.is_visible:
                 self.inject_state()
         finally:
             if not queued:
@@ -2107,7 +2217,7 @@ class _WindowsTrayController:
                 started_at = time.monotonic() if debug_timing else 0.0
                 self._update_tray()
                 measure("update_tray", started_at)
-                if self.visible:
+                if self.visible or self.detached_manager.is_visible:
                     started_at = time.monotonic() if debug_timing else 0.0
                     self.inject_state()
                     measure("inject_state", started_at)
@@ -2116,7 +2226,7 @@ class _WindowsTrayController:
                     manual_refresh.finish(
                         self.latest_state, self.latest_state, queued=self._refresh_queued
                     )
-                if self.visible:
+                if self.visible or self.detached_manager.is_visible:
                     try:
                         self.inject_state()
                     except Exception:
@@ -2453,7 +2563,8 @@ class _WindowsTrayController:
         )
         if not force and encoded == self._last_injected_state:
             return
-        self.window.evaluate_js(f"window.usageApplyState({encoded})")
+        if self.visible:
+            self.window.evaluate_js(f"window.usageApplyState({encoded})")
         self._last_injected_state = encoded
         if self.detached_cards:
             self.detached_manager.broadcast_state(encoded)
@@ -2477,11 +2588,14 @@ class _WindowsTrayController:
             return
         if self.detached_cards:
             if self.detached_manager.is_visible:
-                self.detached_manager.hide_all()
+                self._dispatch_window_mutation(self.detached_manager.hide_all)
             elif self.detached_manager.is_open:
-                self.detached_manager.show_all()
+                self._dispatch_window_mutation(self.detached_manager.show_all)
             else:
-                self.detached_manager.open_all(self._last_injected_state)
+                encoded = self._last_injected_state
+                self._dispatch_window_mutation(
+                    lambda: self.detached_manager.open_all(encoded)
+                )
             return
         if self.visible:
             self._save_window_position()
@@ -2647,7 +2761,7 @@ class _WindowsTrayController:
         self.latest_state.hide_agy = _hide_agy_enabled()
         self.latest_state.hide_grok = _hide_grok_enabled()
         self.latest_state.hide_muse = _hide_muse_enabled()
-        if self.visible:
+        if self.visible or self.detached_manager.is_visible:
             self.inject_state()
         if self.detached_cards:
             self.detached_manager.sync_visible_cards(self._last_injected_state)
@@ -2658,19 +2772,16 @@ class _WindowsTrayController:
         if self.horizontal_layout and self.detached_cards:
             self.detached_cards = False
             save_detached_cards(False)
-            self.detached_manager.close_all()
+            self._dispatch_window_mutation(self.detached_manager.close_all)
         self._apply_horizontal_layout_class()
         self._content_height = None
         if not self.visible:
             self._activate_panel()
         else:
             self._place_window()
-            try:
-                self.window.evaluate_js(
-                    "window.usageInvalidateContentHeight && window.usageInvalidateContentHeight()"
-                )
-            except Exception:
-                pass
+            self._exec_js_async(
+                "window.usageInvalidateContentHeight && window.usageInvalidateContentHeight()"
+            )
         if self.icon is not None:
             self.icon.update_menu()
 
@@ -2688,9 +2799,14 @@ class _WindowsTrayController:
                 self._positioned_this_show = False
                 self.window.hide()
                 self._dispatch_window_mutation(self._sync_webview2_visibility)
-            self.detached_manager.open_all(self._last_injected_state)
+            if self._last_injected_state is None:
+                self.inject_state(force=True)
+            encoded = self._last_injected_state
+            self._dispatch_window_mutation(
+                lambda: self.detached_manager.open_all(encoded)
+            )
         else:
-            self.detached_manager.close_all()
+            self._dispatch_window_mutation(self.detached_manager.close_all)
             self._activate_panel()
         if self.icon is not None:
             self.icon.update_menu()
@@ -3167,7 +3283,12 @@ class _WindowsTrayController:
         # open, so two quick clicks would each load, change and save the preferences, and
         # the later save would drop the earlier change. Actions run one at a time; opening
         # the menu and reporting the height never write, so they skip the queue.
-        if _panel_action(message) in {"open_menu", "content_height", "open_panel_picker"}:
+        if _panel_action(message) in {
+            "open_menu",
+            "content_height",
+            "detached_card_height",
+            "open_panel_picker",
+        }:
             return self._handle_panel_message_now(message)
         with self._panel_action_lock:
             return self._handle_panel_message_now(message)
@@ -3192,6 +3313,11 @@ class _WindowsTrayController:
                 # The scale first: applying the height re-places the window.
                 self._apply_page_scale(payload.get("dpr"))
                 self._apply_content_height(payload.get("height"))
+                return None
+            if action == "detached_card_height":
+                self.detached_manager.set_card_height(
+                    payload.get("card_id"), payload.get("height")
+                )
                 return None
             if action == "set_card_order":
                 # Shared with macOS: drops invalid orders and appends missing cards.

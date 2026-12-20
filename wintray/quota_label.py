@@ -50,8 +50,8 @@ def _light_taskbar() -> bool:
         return False
 
 
-# 8 pt: small enough that two rows fit the default 48 px taskbar.
-LABEL_FONT_POINTS = 8
+# 9 pt Semibold: crisp on the 48 px taskbar without washing out.
+LABEL_FONT_POINTS = 9
 # A single service keeps the original size; only the multi-service grid shrinks.
 SINGLE_LABEL_FONT_POINTS = 10
 type LabelCell = tuple[str, tuple[int, int, int, int]]
@@ -84,7 +84,7 @@ def _label_font_candidates(text: str, language: str = "en") -> tuple[str, ...]:
         return chinese_fonts + japanese_fonts
     if has_kana:
         return japanese_fonts
-    return ("segoeui.ttf",)
+    return ("seguisb.ttf", "segoeui.ttf")
 
 
 def draw_label(

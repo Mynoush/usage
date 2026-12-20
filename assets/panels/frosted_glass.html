@@ -13,14 +13,12 @@
       --ha-text: rgba(234, 235, 238, 0.98);
       --ha-muted: rgba(234, 235, 238, 0.70);
       --ha-subtle: rgba(234, 235, 238, 0.56);
-      --glass-surface: rgba(7, 11, 17, 0.84);
-      --glass-border: rgba(255, 255, 255, 0.13);
+      --glass-surface: #0b1017;
+      --glass-border: rgba(255, 255, 255, 0.14);
       --glass-inset:
         inset 1px 1px 0.5px rgba(255, 255, 255, 0.11),
         inset -1px -1px 0.5px rgba(255, 255, 255, 0.04);
-      --glass-shadow:
-        0 6px 12px rgba(0, 0, 0, 0.42),
-        0 1px 3px rgba(0, 0, 0, 0.28);
+      --glass-shadow: 0 0 0 1px rgba(0, 0, 0, 0.55);
       --divider: rgba(90, 111, 128, 0.28);
       --track: rgba(234, 235, 238, 0.12);
       --pill: rgba(255, 255, 255, 0.07);
@@ -107,9 +105,7 @@
     .card,
     .footer {
       position: relative;
-      background: var(--glass-surface);
-      backdrop-filter: blur(14px) saturate(1.25);
-      -webkit-backdrop-filter: blur(14px) saturate(1.25);
+      background: linear-gradient(165deg, rgba(24, 34, 48, 0.96) 0%, rgba(10, 15, 22, 0.98) 100%);
       border: 1px solid var(--glass-border);
       border-radius: var(--radius);
       box-shadow: var(--glass-shadow), var(--glass-inset);

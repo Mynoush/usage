@@ -30,6 +30,7 @@ from analyzer.reporter import (
     ReportData,
 )
 
+from usage_common.fx import format_usd_brl, get_usd_brl_rate
 from usage_common.i18n import _t as _i18n_t, packaged_resource_path
 from usage_common.usage_lang import detect_lang
 from usage_common.subprocess_utils import hidden_console_kwargs
@@ -88,10 +89,7 @@ def _fmt_tokens(value: int) -> str:
 
 
 def _fmt_cost(value: float | None) -> str:
-    if value is None:
-        return "—"
-    # toLocaleString rounds the printed digits, toFixed (the CSV) the exact binary value.
-    return f"${half_up(Decimal(str(value)), 4 if 0 < value < 1 else 2):,}"
+    return format_usd_brl(value, missing="—", sub_dollar_4dp=True)
 
 
 def _fmt_duration(minutes: float) -> str:
@@ -1656,8 +1654,12 @@ def _render_styles() -> str:
 
 
 def _render_scripts(share_config_json: str) -> str:
+    fx_js = f"window.__USAGE_USD_BRL_RATE = {get_usd_brl_rate():.6f};"
     report_js = REPORT_JS_TEMPLATE.replace("__SHARE_CONFIG_JSON__", share_config_json)
-    return f"{HTML_TO_IMAGE_UMD}\n{report_js}\n{REPORT_DAILY_CHART_JS}\n{REPORT_QUOTA_JS}\n{REPORT_FILTER_JS}\n{REPORT_SHARE_JS}"
+    return (
+        f"{fx_js}\n{HTML_TO_IMAGE_UMD}\n{report_js}\n{REPORT_DAILY_CHART_JS}\n"
+        f"{REPORT_QUOTA_JS}\n{REPORT_FILTER_JS}\n{REPORT_SHARE_JS}"
+    )
 
 
 def generate_html(

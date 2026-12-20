@@ -364,7 +364,16 @@ REPORT_DAILY_CHART_JS = (
   function formatCost(value) {
     const number = Math.round(Math.max(0, Number(value) || 0) * 10000) / 10000;
     const digits = number > 0 && number < 1 ? 4 : 2;
-    return `$${number.toLocaleString('en-US', {minimumFractionDigits: digits, maximumFractionDigits: digits})}`;
+    const usd = `$${number.toLocaleString('en-US', {minimumFractionDigits: digits, maximumFractionDigits: digits})}`;
+    const rate = Number(window.__USAGE_USD_BRL_RATE) || 0;
+    if (rate > 0) {
+      const brl = (number * rate).toLocaleString('pt-BR', {
+        minimumFractionDigits: 2,
+        maximumFractionDigits: 2,
+      });
+      return `${usd} / R$ ${brl}`;
+    }
+    return usd;
   }
 /* CHART_SCALE */
   function formatAxisCost(value, step) {

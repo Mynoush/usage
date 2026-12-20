@@ -282,7 +282,7 @@
     `;
     document.head.appendChild(periodTotalStyle);
     let currentLanguage = "en";
-    let projectRange = "1d";
+    let projectRange = "7d";
     let latestState = null;
 
     function languageTable(language) {

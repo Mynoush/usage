@@ -14,6 +14,7 @@ from functools import cache, lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from usage_common.fx import format_usd_brl
 from usage_common.i18n import _load_i18n_bundle, _t
 
 if TYPE_CHECKING:
@@ -251,7 +252,7 @@ def _token_fields(tokens: int, language: str) -> dict[str, str]:
 
 
 def _fmt_cost(cost: float | None) -> str:
-    return "--" if cost is None else f"${cost:.2f}"
+    return format_usd_brl(cost, missing="--")
 
 
 def _compact_tokens(tokens: int) -> str:

@@ -432,10 +432,19 @@ REPORT_FILTER_JS = (
     if (!known) return '—';
     value = roundCost(value);
     const digits = value > 0 && value < 1 ? 4 : 2;
-    return `$${value.toLocaleString('en-US', {
+    const usd = `$${value.toLocaleString('en-US', {
       minimumFractionDigits: digits,
       maximumFractionDigits: digits,
     })}`;
+    const rate = Number(window.__USAGE_USD_BRL_RATE) || 0;
+    if (rate > 0) {
+      const brl = (value * rate).toLocaleString('pt-BR', {
+        minimumFractionDigits: 2,
+        maximumFractionDigits: 2,
+      });
+      return `${usd} / R$ ${brl}`;
+    }
+    return usd;
   }
 
   function formatDuration(minutes) {

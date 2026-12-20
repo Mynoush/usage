@@ -144,6 +144,67 @@ if os.name == "nt":
     _kernel32.CloseHandle.restype = wintypes.BOOL
 
 
+def _apply_desktop_widget_style(native: Any) -> None:
+    """Keep the panel as a bottom-most tool window (no Alt+Tab / taskbar button)."""
+    if os.name != "nt" or _user32 is None or native is None:
+        return
+    try:
+        native.ShowInTaskbar = False
+    except Exception:
+        pass
+    try:
+        hwnd = int(native.Handle.ToInt64())
+    except Exception:
+        return
+    if not hwnd:
+        return
+    gwl_exstyle = -20
+    ws_ex_toolwindow = 0x00000080
+    ws_ex_appwindow = 0x00040000
+    hwnd_bottom = 1
+    swp_flags = 0x0001 | 0x0002 | 0x0010 | 0x0020  # NOSIZE | NOMOVE | NOACTIVATE | FRAMECHANGED
+    get_long = getattr(_user32, "GetWindowLongPtrW", _user32.GetWindowLongW)
+    set_long = getattr(_user32, "SetWindowLongPtrW", _user32.SetWindowLongW)
+    try:
+        get_long.argtypes = [wintypes.HWND, ctypes.c_int]
+        get_long.restype = ctypes.c_ssize_t
+        set_long.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
+        set_long.restype = ctypes.c_ssize_t
+        ex_style = int(get_long(hwnd, gwl_exstyle))
+        new_style = (ex_style | ws_ex_toolwindow) & ~ws_ex_appwindow
+        if new_style != ex_style:
+            set_long(hwnd, gwl_exstyle, new_style)
+        _user32.SetWindowPos(hwnd, hwnd_bottom, 0, 0, 0, 0, swp_flags)
+    except Exception:
+        logger.debug("Unable to apply desktop widget window style", exc_info=True)
+    # Remove outer DWM rectangle/backdrop/border so only the WebView2 cards show
+    try:
+        drawing = importlib.import_module("System.Drawing")
+        try:
+            native.BackColor = drawing.Color.FromArgb(0, 0, 0, 0)
+        except Exception:
+            native.BackColor = drawing.Color.Black
+    except Exception:
+        logger.debug("Unable to set transparent BackColor", exc_info=True)
+    try:
+        dwmapi = ctypes.windll.dwmapi
+
+        class _Margins(ctypes.Structure):
+            _fields_ = [
+                ("left", ctypes.c_int),
+                ("right", ctypes.c_int),
+                ("top", ctypes.c_int),
+                ("bottom", ctypes.c_int),
+            ]
+
+        dwmapi.DwmSetWindowAttribute(hwnd, 38, ctypes.byref(ctypes.c_int(1)), 4)  # DWMSBT_NONE
+        dwmapi.DwmSetWindowAttribute(hwnd, 2, ctypes.byref(ctypes.c_int(1)), 4)   # DWMNCRP_DISABLED
+        dwmapi.DwmSetWindowAttribute(hwnd, 34, ctypes.byref(ctypes.c_uint(0xFFFFFFFE)), 4)  # DWMWA_BORDER_COLOR = NONE
+        dwmapi.DwmExtendFrameIntoClientArea(hwnd, ctypes.byref(_Margins(-1, -1, -1, -1)))
+    except Exception:
+        logger.debug("Unable to clear outer DWM frame", exc_info=True)
+
+
 def _webview2_controller(native: Any) -> Any:
     """Best-effort access to pywebview's private WebView2 controller."""
     try:
@@ -482,11 +543,21 @@ JS_SHIM = (
   });
 })();
 
+// Keep the window position lock persisted across restarts.
+window.__usageWindowLocked = (function() {
+  try {
+    return localStorage.getItem('usage.windowLocked') === '1';
+  } catch (e) {
+    return false;
+  }
+})();
+
 // Panel assets register their card reorder handler in the bubbling phase. This
 // earlier capture listener turns their empty card area into a native drag
 // region without changing the shared macOS HTML.  Add the class only after
 // excluding controls, so pywebview never treats a button click as a window drag.
 document.addEventListener('pointerdown', function(event) {
+  if (window.__usageWindowLocked) return;
   var target = event.target;
   var card = target && target.closest && target.closest(
     '[data-card="claude"], [data-card="codex"], [data-card="agy"], '
@@ -494,7 +565,7 @@ document.addEventListener('pointerdown', function(event) {
   );
   var interactive = target && target.closest && target.closest(
     'button, a, input, select, textarea, label, summary, [contenteditable], '
-    + '[role="button"], .codex-stale-info, .stale-info'
+    + '[role="button"], .codex-stale-info, .stale-info, .usage-window-lock-btn'
   );
   if (!card || event.button !== 0 || interactive) return;
   card.classList.add('pywebview-drag-region', 'usage-card-window-dragging');
@@ -509,36 +580,118 @@ document.addEventListener('pointerdown', function(event) {
 }, true);
 
 // Keep the native drag target deliberately small so it remains distinct from
-// normal panel interaction.
+// normal panel interaction, paired with a lock/unlock toggle button.
 document.addEventListener('DOMContentLoaded', function() {
+  var lockedSvg = '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>';
+  var unlockedSvg = '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 7.8-1.2"/></svg>';
+
   var handle = document.createElement('div');
-  handle.className = 'usage-window-drag-handle pywebview-drag-region';
+  handle.className = 'usage-window-drag-handle';
   handle.setAttribute('aria-hidden', 'true');
   document.body.appendChild(handle);
+
+  var lockBtn = document.createElement('button');
+  lockBtn.type = 'button';
+  lockBtn.className = 'usage-window-lock-btn';
+  document.body.appendChild(lockBtn);
+
+  function syncLockUi() {
+    var locked = Boolean(window.__usageWindowLocked);
+    if (locked) {
+      handle.classList.remove('pywebview-drag-region');
+      handle.classList.add('is-locked');
+      lockBtn.classList.add('is-locked');
+      lockBtn.setAttribute('aria-pressed', 'true');
+      lockBtn.title = 'Destravar posição da janela';
+      lockBtn.setAttribute('aria-label', 'Destravar posição da janela');
+      lockBtn.innerHTML = lockedSvg;
+    } else {
+      handle.classList.add('pywebview-drag-region');
+      handle.classList.remove('is-locked');
+      lockBtn.classList.remove('is-locked');
+      lockBtn.setAttribute('aria-pressed', 'false');
+      lockBtn.title = 'Travar posição da janela';
+      lockBtn.setAttribute('aria-label', 'Travar posição da janela');
+      lockBtn.innerHTML = unlockedSvg;
+    }
+  }
+
+  lockBtn.addEventListener('click', function(event) {
+    event.preventDefault();
+    event.stopPropagation();
+    window.__usageWindowLocked = !window.__usageWindowLocked;
+    try {
+      localStorage.setItem('usage.windowLocked', window.__usageWindowLocked ? '1' : '0');
+    } catch (e) {}
+    syncLockUi();
+  });
+
+  syncLockUi();
 });
 </script>
 <style>
 .usage-window-drag-handle {
   position: fixed;
-  top: 4px;
+  top: 10px;
   left: 50%;
   z-index: 2147483647;
   width: 56px;
-  height: 7px;
+  height: 6px;
   margin-left: -28px;
   border-radius: 99px;
   background: rgba(127, 127, 127, .28);
   cursor: grab;
-  opacity: .35;
+  opacity: .38;
   transition: opacity .15s ease, background .15s ease;
 }
 .usage-window-drag-handle:hover {
   background: rgba(127, 127, 127, .65);
   opacity: 1;
 }
+.usage-window-drag-handle.is-locked {
+  cursor: default;
+  opacity: .16;
+  pointer-events: none;
+}
 .usage-window-drag-handle:active,
 .usage-card-window-dragging {
   cursor: grabbing;
+}
+.usage-window-lock-btn {
+  position: fixed;
+  top: 4px;
+  left: calc(50% + 36px);
+  z-index: 2147483647;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 1px solid rgba(234, 235, 238, 0.16);
+  border-radius: 99px;
+  background: rgba(12, 18, 26, 0.62);
+  color: rgba(234, 235, 238, 0.72);
+  cursor: pointer;
+  opacity: .68;
+  transition: opacity .15s ease, background .15s ease, border-color .15s ease, color .15s ease;
+}
+.usage-window-lock-btn:hover {
+  opacity: 1;
+  background: rgba(122, 162, 190, 0.28);
+  border-color: rgba(122, 162, 190, 0.52);
+  color: #ffffff;
+}
+.usage-window-lock-btn.is-locked {
+  opacity: .95;
+  background: rgba(122, 162, 190, 0.30);
+  border-color: rgba(122, 162, 190, 0.64);
+  color: #dcebf7;
+}
+.usage-window-lock-btn:focus-visible {
+  outline: 2px solid rgb(122, 162, 190);
+  outline-offset: 2px;
+  opacity: 1;
 }
 .usage-panel-menu-backdrop {
   position: fixed;
@@ -1039,6 +1192,7 @@ class _WindowsTrayController:
         self._window_mutation_lock = threading.Lock()
         self._window_mutation_scheduled = False
         self._panel_action_lock = threading.RLock()
+        self._initial_desktop_show_done = False
 
     def _empty_state(self) -> menubar_state.PopoverState:
         missing = menubar_state._missing_row
@@ -1180,6 +1334,9 @@ class _WindowsTrayController:
         elif self._awaiting_panel_state:
             self.inject_state(force=True)
             self._invalidate_switched_panel_height(loaded_panel_id)
+        if not self._initial_desktop_show_done and not self.visible and not self.stopping.is_set():
+            self._initial_desktop_show_done = True
+            threading.Thread(target=self._activate_panel, daemon=True).start()
 
     def _invalidate_switched_panel_height(self, loaded_panel_id: str) -> None:
         # pywebview runs this handler on its own thread, so the next switch can
@@ -2274,8 +2431,10 @@ class _WindowsTrayController:
 
     def _show_panel_on_ui_thread(self) -> None:
         if self.visible and not self.stopping.is_set() and self.window is not None:
+            _apply_desktop_widget_style(self.window.native)
             self._sync_webview2_visibility()
             self.window.show()
+            _apply_desktop_widget_style(self.window.native)
             if not self.mock:
                 self._panel_activity.start()
 
@@ -3360,8 +3519,10 @@ def run_app(
         height=controller.panel_height(),
         frameless=True,
         easy_drag=False,
-        on_top=True,
+        on_top=False,
         hidden=True,
+        transparent=True,
+        shadow=False,
         background_color=_system_background_color(),
     )
     if window is None:

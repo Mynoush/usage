@@ -8,19 +8,18 @@
       --muse: #0082FB;
       color-scheme: dark;
       --bg: #0b242c;
-      --panel: rgba(2, 10, 14, 0.10);
+      --panel: transparent;
       --shade: rgba(2, 10, 14, 0.34);
       /* Subtitle-style halo: darkens the scene only around glyphs, so cards can stay clear. */
       --glyph-shade:
         0 0 2px rgba(2, 10, 14, 0.85),
         0 0 5px rgba(2, 10, 14, 0.70),
-        0 0 11px rgba(2, 10, 14, 0.60),
-        0 0 18px rgba(2, 10, 14, 0.45);
+        0 0 9px rgba(2, 10, 14, 0.55);
       --panel-border: rgba(214, 246, 242, 0.24);
       --line: rgba(214, 246, 242, 0.16);
       --text: #ffffff;
       --muted: rgba(248, 253, 252, 0.95);
-      --track: rgba(2, 10, 14, 0.38);
+      --track: rgba(2, 10, 14, 0.16);
       --button: rgba(6, 22, 28, 0.36);
       --button-border: rgba(255, 255, 255, 0.24);
       --button-hover: rgba(255, 255, 255, 0.20);
@@ -116,11 +115,7 @@
 
     .card {
       padding: 13px 15px 12px;
-      /* Shade the label and number columns; the empty middle shows the lake. */
-      background:
-        linear-gradient(90deg, var(--shade) 0%, transparent 34%),
-        linear-gradient(270deg, var(--shade) 0%, var(--shade) 20%, transparent 52%),
-        var(--panel);
+      background: var(--panel);
     }
 
     .card[data-card="projects"],
@@ -1107,13 +1102,19 @@
       var attr = lakeRoot.getAttribute("data-lake-rain");
       if (attr === "1") return 1.0;
       if (attr === "0") return 0.0;
-      var criticalCards = document.querySelectorAll('.card[data-critical="true"]');
-      for (var i = 0; i < criticalCards.length; i++) {
-        if (getComputedStyle(criticalCards[i]).display !== "none") {
-          return 1.0;
-        }
+      // Weather follows the busiest visible quota: clear below 50%, clouds and
+      // drizzle build toward 90%, full rain from the critical threshold.
+      var peak = 0;
+      var rows = document.querySelectorAll('.card .row[data-available="true"] .fill');
+      for (var i = 0; i < rows.length; i++) {
+        var card = rows[i].closest(".card");
+        if (!card || getComputedStyle(card).display === "none" || rows[i].closest("[hidden]")) continue;
+        var pct = parseFloat(rows[i].style.width);
+        if (pct > peak) peak = pct;
       }
-      return 0.0;
+      if (peak >= 90) return 1.0;
+      var t = Math.max(0, Math.min(1, (peak - 50) / 40));
+      return Math.pow(t, 0.7) * 0.85;
     }
 
     function lakeMeasureLayout() {
@@ -1141,7 +1142,8 @@
           var firstBottom = paddingTop * zoom + height;
           var gapLimit = firstBottom + gap * 0.9 * zoom;
           var horizon = Math.max(120.0 * zoom, firstBottom + 10.0 * zoom);
-          lakeWaterline = contentTop + Math.min(horizon, gapLimit, 260.0 * zoom);
+          // Sit the shore 55px lower so the island and pagoda clear the first card's text.
+          lakeWaterline = contentTop + Math.min(horizon, gapLimit, 260.0 * zoom) + 55.0 * zoom;
           break;
         }
       }
@@ -1518,7 +1520,7 @@
       "    float yCoord = tilted.y / yStep - rainRows + colOff;",
       "    float rowIdx = mod(floor(yCoord) + 64.0, 128.0) - 64.0;",
       "    float rowRnd = hash21(vec2(colIdx, rowIdx + fl * 53.0));",
-      "    if (rowRnd > 0.45) {",
+      "    if (rowRnd > 1.0 - 0.55 * uRain) {",
       "      float localY = fract(yCoord);",
       "      float streakLen = 0.26 + 0.22 * rowRnd;",
       "      float yMask = smoothstep(0.0, 0.07, localY) * (1.0 - smoothstep(streakLen - 0.15, streakLen, localY));",

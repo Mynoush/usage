@@ -1018,7 +1018,7 @@ def test_read_year_ledger_merges_git_project_names(
                         "total_tokens": 150,
                         "cost": 1.5,
                         "model_tokens": {"model.git": 150},
-                        "project_tokens": {"obsidian00": 100, "obsidian00.git": 50},
+                        "project_tokens": {"my-project": 100, "my-project.git": 50},
                         "agent_tokens": {"agent.git": 150},
                         "sessions": 2,
                     },
@@ -1031,7 +1031,7 @@ def test_read_year_ledger_merges_git_project_names(
 
     ledger = reporter._read_year_ledger()
 
-    assert ledger["days"]["2026-06-17"]["project_tokens"] == {"obsidian00": 150}
+    assert ledger["days"]["2026-06-17"]["project_tokens"] == {"my-project": 150}
     assert ledger["days"]["2026-06-17"]["model_tokens"] == {"model.git": 150}
     assert ledger["days"]["2026-06-17"]["agent_tokens"] == {"agent.git": 150}
 
@@ -1482,7 +1482,7 @@ def test_year_activity_is_fresh_and_kept_out_of_disk_cache(
     assert cached["data"]["contribution"]["active_days"] == 0
     assert cached["data"]["wrapped"]["active_days"] == 0
     assert set(cached["data"]) == {"contribution", "wrapped"}
-    assert cached["schema_version"] == 12
+    assert cached["schema_version"] == 13
     assert all(day["tokens"] == 0 for week in data["contribution"]["weeks"] for day in week)
     assert data["wrapped"]["total_tokens"] == data["wrapped"]["total_cost"] == 0
     activity_file.write_text(

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -288,7 +289,7 @@ function makeEnvironment(
     project: 'Project',
     rank: 'Rank',
     startTime: 'Start time',
-    trendCompareDown: 'Last complete week (W{week}) dropped {pct}% vs the preceding week.',
+    trendCompareDown: 'Usage in the week of {week} was down {pct}% from the previous week.',
     trendPartialWeek: 'only {days} days',
     trendIncompleteWeek: 'Incomplete week',
     compositionMissing: 'Another {tokens} tokens have no input/output breakdown.',
@@ -655,10 +656,10 @@ assert.equal(crossYear.tokens, 100);
 assert.equal(crossYear.cost, 1);
 const crossRows = trendRows();
 assert.equal(crossRows.length, 1);
-assert.equal(crossRows[0].querySelector('.week').textContent, 'W1 (12/29–01/04)');
+assert.equal(crossRows[0].querySelector('.week').textContent, '12/29–01/04');
 assert.equal(crossRows[0].querySelector('em').textContent, '100');
 assert.equal(crossRows[0].getAttribute('title'),
-  'W1 (12/29–01/04) · 2025-12-29 – 2026-01-04 · 100 · $1.00');
+  '2025-12-29 – 2026-01-04 · 100 · $1.00');
 assert.equal(crossRows[0].querySelector('.delta').textContent, '');
 assert.equal(
   filterEnv.trendSection.querySelector('.trend-summary').textContent,
@@ -722,7 +723,7 @@ assert.equal(emptyDump.includes('Infinity'), false);
 const oneDay = applyFilter('2026-01-05', '2026-01-05');
 assert.equal(oneDay.tokens, 400);
 assert.equal(trendRows().length, 1);
-assert.equal(trendRows()[0].querySelector('.week').textContent, 'W2 (01/05–01/05) · only 1 days');
+assert.equal(trendRows()[0].querySelector('.week').textContent, '01/05–01/05 · only 1 days');
 assert.equal(trendRows()[0].querySelector('.delta').textContent, 'in progress');
 assert.equal(filterEnv.compositionSection.hidden, false);
 const oneDaySessions = filterEnv.sessionSection.querySelectorAll('tr').slice(1);
@@ -736,7 +737,7 @@ applyFilter('2025-12-28', '2026-01-05');
 const fullRows = trendRows();
 assert.deepEqual(
   fullRows.map((row) => row.querySelector('.week').textContent),
-  ['W52 (12/28–12/28) · only 1 days', 'W1 (12/29–01/04)', 'W2 (01/05–01/05)']
+  ['12/28–12/28 · only 1 days', '12/29–01/04', '01/05–01/05']
 );
 assert.deepEqual(
   fullRows.map((row) => row.querySelector('em').textContent),
@@ -863,13 +864,13 @@ const monthChart = monthEnv.trendSection.querySelector('.daily-chart-wrap');
 assert.deepEqual(monthChart.querySelectorAll('.daily-x-label').map((el) => el.textContent),
   ['01-31', '03-01', '04-02']);
 assert.deepEqual(monthChart.querySelectorAll('.daily-y-label').map((el) => el.textContent),
-  ['2', '1', '0']);
+  ['1', '0']);
 monthCube.rows = monthCube.rows.map((row) => [...row.slice(0, 4), 0, 0, 0, 0, 0, 1]);
 const zeroChartEnv = run(makeEnvironment(monthCube, {}, true, [], true));
 window.usageReportFilter.applyBounds({from: monthDays[0], to: monthDays.at(-1)});
 assert.ok(zeroChartEnv.trendSection.querySelector('.daily-chart-wrap').querySelector('.empty'));
 for (const [peak, ceiling] of [
-  [1040000000, '1.20B'], [900000000, '1.00B'], [1000000000, '1.20B'], [999, '1.0K'],
+  [1040000000, '1.2B'], [900000000, '1B'], [1000000000, '1B'], [999, '1K'],
 ]) {
   const axisCube = {...chartCube, dates: ['2026-03-01'], rows: [[0, 0, 0, 0, peak, 0, 0, 0, 0, 1]]};
   const axisEnv = run(makeEnvironment(axisCube, {}, false, [], true));
@@ -1400,10 +1401,412 @@ def test_csv_excludes_unattributed_from_top_ten_and_appends_it_last(tmp_path: Pa
     ]
     assert [row["name"] for row in plain_projects] == [
         *[f"project-{i:02d}" for i in range(1, 11)],
-        "Old records (totals only)",
+        "No project recorded",
     ]
     assert plain_projects[-1]["cost_usd"] == "—"
     masked_projects = [
         row for row in csv_module.DictReader(masked_text.splitlines()) if row["type"] == "project"
     ]
     assert [row["name"] for row in masked_projects] == [f"Project {i}" for i in range(1, 12)]
+
+
+@pytest.mark.skipif(NODE is None, reason="Node.js is unavailable")
+@pytest.mark.parametrize("language", ["en", "zh-TW", "zh-CN", "ja", "ko"])
+def test_bounded_period_preserves_python_comparison_across_languages_and_resets_on_other_ranges(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    language: str,
+) -> None:
+    from datetime import UTC, datetime, tzinfo
+
+    from adapters.types import AgentInfo, UsageEntry
+    from analyzer import claude_activity, dispatch_ledger, reporter, subscription, usage_snapshot
+    from ui import html_report
+    from ui.report_scripts import REPORT_JS_TEMPLATE
+    from usage_common.i18n import _t as ui_t
+
+    fixed_now = datetime(2026, 12, 22, 12, tzinfo=UTC)
+    entries = [
+        UsageEntry(
+            datetime(2026, 12, day, 12, tzinfo=UTC),
+            f"s-{day}",
+            f"s-{day}",
+            f"s-{day}",
+            "gpt-5-codex",
+            tokens,
+            0,
+            0,
+            0,
+            cost,
+            "studio",
+            "codex",
+        )
+        for day, tokens, cost in ((9, 100, 1.0), (16, 50, 0.5), (22, 150, 1.5))
+    ]
+
+    def _fixed_now(tz: tzinfo | None = None) -> datetime:
+        return fixed_now.astimezone(tz) if tz else fixed_now.replace(tzinfo=None)
+
+    monkeypatch.setattr(
+        reporter,
+        "datetime",
+        type("FixedDateTime", (), {"now": staticmethod(_fixed_now)}),
+    )
+    monkeypatch.setattr(reporter, "_load_agent_entries", lambda *_args: entries)
+    monkeypatch.setattr(reporter, "_read_year_ledger", lambda: {"days": {}})
+    monkeypatch.setattr(
+        reporter,
+        "_load_year_data_cached",
+        lambda *_args, **_kwargs: {"contribution": {}, "wrapped": {}},
+    )
+    monkeypatch.setattr(reporter, "_load_persona_for_period", lambda *_args: None)
+    monkeypatch.setattr(reporter, "is_model_priced", lambda *_args: True)
+    monkeypatch.setattr(usage_snapshot, "record_entries", lambda *_args, **_kwargs: {})
+    monkeypatch.setattr(
+        usage_snapshot,
+        "merge_live_with_snapshot",
+        lambda e, d, *_args: (e, d),
+    )
+    monkeypatch.setattr(dispatch_ledger, "load_windows", lambda: {})
+    monkeypatch.setattr(claude_activity, "activity_dates", lambda: frozenset())
+    monkeypatch.setattr(subscription, "load_subscriptions", lambda: [])
+
+    data = reporter.build_report_data([AgentInfo("codex", "Codex", "", True)], "last7")
+    assert data["cube"]["dates"] == ["2026-12-16", "2026-12-22"]
+    assert len(data["cube"]["rows"]) == 2
+    expected_vs_prev = ui_t(language, "report_kpi_vs_prev_period")
+    config = html_report._share_config_json(language, interactive=True)
+    start = REPORT_JS_TEMPLATE.index("function buildShareFilename(")
+    end = REPORT_JS_TEMPLATE.index("\nlet snakeTimer", start)
+    share_js = REPORT_JS_TEMPLATE[start:end]
+    start = REPORT_JS_TEMPLATE.index("async function withShareableReport(")
+    end = REPORT_JS_TEMPLATE.index("\nasync function downloadCsv(", start)
+    share_js += REPORT_JS_TEMPLATE[start:end]
+
+    prefix = NODE_HARNESS.split("\nglobal.document = {querySelector: () => null", 1)[0]
+    script = prefix.replace("__REPORT_DAILY_CHART_JS__", json.dumps(REPORT_DAILY_CHART_JS)).replace(
+        "__REPORT_FILTER_JS__", json.dumps(REPORT_FILTER_JS)
+    )
+    cube_json = json.dumps(data["cube"])
+    sessions_json = json.dumps(data["sessions"])
+    script += f"""
+const cubeData = {cube_json};
+const sessionData = {sessions_json};
+const env = makeEnvironment(cubeData, {{}}, false, sessionData, true);
+Object.assign(shareConfig, {config});
+run(env);
+const initial = window.usageReportFilter.summarizeRange(env.fromInput.value, env.toInput.value);
+assert.equal(initial.tokens, 200);
+assert.equal(initial.hasPrevious, true);
+assert.equal(initial.previousTokens, 100);
+assert.equal(initial.previousCost, 1.0);
+const expectedTokensSub = `200\\n↑100% ${{shareConfig.vsPrevious}}`;
+assert.equal(env.cards.tokens.querySelector('i').textContent, expectedTokensSub);
+assert.equal(env.cards.cost.querySelector('i').textContent, `↑100% ${{shareConfig.vsPrevious}}`);
+assert.equal(shareConfig.vsPrevious, {json.dumps(expected_vs_prev)});
+
+// Unmasked export & reopen preserves the comparison on initial range.
+function documentElement(body) {{
+  return {{
+    cloneNode: () => documentElement({{dataset: {{...body.dataset}}}}),
+    querySelector: (selector) => selector === 'body' ? body : null,
+    get outerHTML() {{
+      const attrs = Object.entries(body.dataset).map(([key, value]) =>
+        `data-${{key.replace(/[A-Z]/g, letter => '-' + letter.toLowerCase())}}="${{value}}"`
+      );
+      return `<html><body ${{attrs.join(' ')}}></body></html>`;
+    }},
+  }};
+}}
+document.documentElement = documentElement(document.body);
+const reportRoot = new Element('div');
+function closeShareModal() {{}}
+function stopSnakeAndRestore() {{}}
+let download;
+function downloadBlob(blob, filename) {{ download = {{blob, filename}}; }}
+(async () => {{
+  await eval({json.dumps(share_js)} + '\\ndownloadHtml(false);');
+  const html = await download.blob.text();
+  const reopened = makeEnvironment(cubeData, {{}}, false, sessionData, true);
+  Object.assign(shareConfig, {config});
+  for (const [, key, value] of html.matchAll(/data-([a-z-]+)="([^"]*)"/g)) {{
+    const property = key.replace(/-([a-z])/g, (_match, letter) => letter.toUpperCase());
+    document.body.dataset[property] = value;
+  }}
+  run(reopened);
+  assert.equal(
+    reopened.cards.tokens.querySelector('i').textContent,
+    expectedTokensSub,
+  );
+  assert.equal(
+    reopened.cards.cost.querySelector('i').textContent,
+    `↑100% ${{shareConfig.vsPrevious}}`,
+  );
+
+  // Masked export removes #usage-cube-data; reopening restores dates and preserves cards.
+  const preTokensText = env.cards.tokens.querySelector('i').textContent;
+  const preCostText = env.cards.cost.querySelector('i').textContent;
+  document.documentElement = documentElement(document.body);
+  document.querySelector = () => null;
+  document.querySelectorAll = () => [];
+  await eval({json.dumps(share_js)} + '\\ndownloadHtml(true);');
+  const maskedHtml = await download.blob.text();
+  const maskedEnv = makeEnvironment(cubeData, {{}}, false, sessionData, true);
+  Object.assign(shareConfig, {config});
+  maskedEnv.cards.tokens.querySelector('i').textContent = preTokensText;
+  maskedEnv.cards.cost.querySelector('i').textContent = preCostText;
+  const reopenedQuery = document.querySelector;
+  document.querySelector = (selector) => (
+    selector === '#usage-cube-data' ? null : reopenedQuery(selector)
+  );
+  for (const [, key, value] of maskedHtml.matchAll(/data-([a-z-]+)="([^"]*)"/g)) {{
+    const property = key.replace(/-([a-z])/g, (_match, letter) => letter.toUpperCase());
+    document.body.dataset[property] = value;
+  }}
+  run(maskedEnv);
+  assert.equal(maskedEnv.fromInput.value, '2026-12-16');
+  assert.equal(maskedEnv.toInput.value, '2026-12-22');
+  assert.equal(maskedEnv.cards.tokens.querySelector('i').textContent, preTokensText);
+  assert.equal(maskedEnv.cards.cost.querySelector('i').textContent, preCostText);
+
+  // Switching to another date range uses the standard JS logic (no stored previous period).
+  const freshEnv = makeEnvironment(cubeData, {{}}, false, sessionData, true);
+  Object.assign(shareConfig, {config});
+  run(freshEnv);
+  freshEnv.shortcutButtons.find((button) => button.dataset.range === 'today').fire('click');
+  assert.equal(freshEnv.cards.tokens.querySelector('i').textContent, '150');
+  assert.equal(freshEnv.cards.cost.querySelector('i'), null);
+
+  // Single-day bounded cube must not leak the 7-day comparison onto 'today'.
+  const singleDayCube = JSON.parse(JSON.stringify(cubeData));
+  singleDayCube.dates = ['2026-12-22'];
+  singleDayCube.rows = [singleDayCube.rows[1]];
+  singleDayCube.rows[0][0] = 0;
+  const singleEnv = makeEnvironment(singleDayCube, {{}}, false, [], true);
+  Object.assign(shareConfig, {config});
+  run(singleEnv);
+  assert.equal(
+    singleEnv.cards.tokens.querySelector('i').textContent,
+    `150\\n↑50% ${{shareConfig.vsPrevious}}`,
+  );
+  singleEnv.shortcutButtons.find((button) => button.dataset.range === 'today').fire('click');
+  assert.equal(singleEnv.cards.tokens.querySelector('i').textContent, '150');
+}})().catch((err) => {{ console.error(err); process.exit(1); }});
+"""
+    path = tmp_path / f"bounded-comparison-{language}.cjs"
+    path.write_text(script, encoding="utf-8")
+    subprocess.run([NODE or "node", str(path)], check=True, capture_output=True, text=True)
+
+
+@pytest.mark.skipif(NODE is None, reason="Node.js is unavailable")
+@pytest.mark.parametrize(
+    ("previous", "current", "expected_delta", "expected_summary_part"),
+    [
+        (200, 189, ("down", "↘ -6%"), "down 6%"),
+        (200, 211, ("up", "↗ +6%"), "1.1 times"),
+        (1000, 949, ("down", "↘ -5%"), "down 5%"),
+        (1000, 1051, ("up", "↗ +5%"), "1.1 times"),
+        (200, 190, ("flat", "→ 0%"), "about the same"),
+        (200, 210, ("flat", "→ 0%"), "about the same"),
+    ],
+)
+def test_weekly_trend_threshold_and_half_away_rounding_match_python_and_js(
+    tmp_path: Path,
+    previous: int,
+    current: int,
+    expected_delta: tuple[str, str],
+    expected_summary_part: str,
+) -> None:
+    from datetime import date
+
+    from ui import html_report
+
+    weekly: list[dict[str, int | float]] = [
+        {"year": 2026, "week": 1, "tokens": previous, "cost": 1.0},
+        {"year": 2026, "week": 2, "tokens": current, "cost": 1.0},
+    ]
+    date_to = date(2026, 1, 11)
+    py_delta = html_report._trend_delta(current, previous, "en")
+    py_summary = html_report._trend_summary(weekly, "en", date_to)
+    assert py_delta == expected_delta
+    assert expected_summary_part in py_summary
+
+    cube = {
+        "today": "2026-01-11",
+        "dates": ["2025-12-29", "2026-01-05", "2026-01-11"],
+        "agents": [{"id": "codex", "name": "Codex"}],
+        "models": [{"name": "gpt", "cost_known": True}],
+        "projects": ["studio"],
+        "rows": [
+            [0, 0, 0, 0, previous, 0, 0, 0, 1.0, 1],
+            [1, 0, 0, 0, current, 0, 0, 0, 1.0, 1],
+        ],
+    }
+    config = json.loads(html_report._share_config_json("en", interactive=True))
+    prefix = NODE_HARNESS.split("\nglobal.document = {querySelector: () => null", 1)[0]
+    script = prefix.replace("__REPORT_DAILY_CHART_JS__", json.dumps(REPORT_DAILY_CHART_JS)).replace(
+        "__REPORT_FILTER_JS__", json.dumps(REPORT_FILTER_JS)
+    )
+    script += f"\nconst env = makeEnvironment({json.dumps(cube)}, {{}}, false, [], true);\n"
+    script += f"Object.assign(shareConfig, {json.dumps(config)});\nrun(env);\n"
+    script += "window.usageReportFilter.applyBounds({from: '2025-12-29', to: '2026-01-11'});\n"
+    script += f"""
+const cols = env.trendSection.querySelector('.trend').querySelectorAll('.weekly-column');
+const lastDelta = cols[cols.length - 1].querySelector('.delta');
+assert.equal(lastDelta.className, {json.dumps(f"delta {expected_delta[0]}")});
+assert.equal(lastDelta.textContent, {json.dumps(expected_delta[1])});
+const summary = env.trendSection.querySelector('.trend-summary').textContent;
+assert.equal(summary, {json.dumps(py_summary)});
+"""
+    path = tmp_path / "trend-rounding.cjs"
+    path.write_text(script, encoding="utf-8")
+    subprocess.run([NODE or "node", str(path)], check=True, capture_output=True, text=True)
+
+
+@pytest.mark.skipif(NODE is None, reason="Node.js is unavailable")
+def test_previous_period_change_rounds_the_same_in_python_and_js() -> None:
+    from ui import html_report
+
+    pairs = [(189, 200), (211, 200), (187, 200), (213, 200), (995, 1000), (1005, 1000), (999, 1000)]
+    functions = "".join(
+        re.findall(r"  function (?:deltaText|roundHalfAway)\(.*?\n  }\n", REPORT_FILTER_JS, re.S)
+    )
+    script = (
+        f"const shareConfig = {{vsPrevious: 'vs'}};\n{functions}"
+        f"console.log(JSON.stringify({json.dumps(pairs)}.map(([a, b]) => deltaText(a, b, true))));"
+    )
+    result = subprocess.run(
+        [NODE or "node", "-e", script], check=True, capture_output=True, encoding="utf-8"
+    )
+
+    expected = ["↓6% vs", "↑6% vs", "↓7% vs", "↑7% vs", "↓1% vs", "↑1% vs", "↑0% vs"]
+    assert [html_report._delta_sub(a, b, "vs") for a, b in pairs] == expected
+    assert json.loads(result.stdout) == expected
+
+
+@pytest.mark.skipif(NODE is None, reason="Node.js is unavailable")
+def test_tokens_and_costs_round_the_same_in_python_and_js() -> None:
+    from ui import html_report
+
+    tokens = [
+        999,
+        1050,
+        1150,
+        2250,
+        999_949,
+        999_950,
+        1_250_000,
+        1_350_000,
+        2_250_000,
+        1_125_000_000,
+    ]
+    costs = [0, 0.00005, 0.0625, 0.99999, 1.005, 1.125, 2.675, 1234.565, 1.23496]
+
+    def functions(source: str, names: str) -> str:
+        return "".join(re.findall(rf"  function (?:{names})\(.*?\n  }}\n", source, re.S))
+
+    filter_js = functions(REPORT_FILTER_JS, "formatTokens|formatCost|csvCost|roundCost")
+    chart_js = functions(REPORT_DAILY_CHART_JS, "formatTokens")
+    script = (
+        f"const tokens = {json.dumps(tokens)}, costs = {json.dumps(costs)};\n"
+        f"const chart = (() => {{\n{chart_js}return tokens.map(formatTokens); }})();\n{filter_js}"
+        "console.log(JSON.stringify([chart, tokens.map(formatTokens),"
+        " costs.map((c) => formatCost(c, true)), costs.map((c) => csvCost(c, true))]));"
+    )
+    result = subprocess.run(
+        [NODE or "node", "-e", script], check=True, capture_output=True, encoding="utf-8"
+    )
+
+    # Report data arrives with costs already rounded to four decimals.
+    rounded = [round(cost, 4) for cost in costs]
+    python_tokens = [html_report._fmt_tokens(value) for value in tokens]
+    assert python_tokens[6] == "1.3M"
+    assert json.loads(result.stdout) == [
+        python_tokens,
+        python_tokens,
+        [html_report._fmt_cost(cost) for cost in rounded],
+        [html_report._csv_cost(cost) for cost in rounded],
+    ]
+
+
+@pytest.mark.skipif(NODE is None, reason="Node.js is unavailable")
+def test_cost_card_change_ignores_summing_noise(tmp_path: Path) -> None:
+    from ui import html_report
+
+    costs = [1.05] * 9
+    assert sum(costs) != 9.45
+    cube = {
+        "today": "2026-12-22",
+        "dates": ["2026-12-09", "2026-12-22"],
+        "agents": [{"id": "codex", "name": "Codex"}],
+        "models": [{"name": "gpt", "cost_known": True}],
+        "projects": [f"project-{index}" for index in range(9)],
+        "rows": [
+            [0, 0, 0, 0, 100, 0, 0, 0, 10.0, 1],
+            *([1, 0, 0, index, 10, 0, 0, 0, cost, 1] for index, cost in enumerate(costs)),
+        ],
+    }
+    config = json.loads(html_report._share_config_json("en", interactive=True))
+    prefix = NODE_HARNESS.split("\nglobal.document = {querySelector: () => null", 1)[0]
+    script = prefix.replace("__REPORT_DAILY_CHART_JS__", json.dumps(REPORT_DAILY_CHART_JS)).replace(
+        "__REPORT_FILTER_JS__", json.dumps(REPORT_FILTER_JS)
+    )
+    script += f"""
+const env = makeEnvironment({json.dumps(cube)}, {{}}, false, [], true);
+Object.assign(shareConfig, {json.dumps(config)});
+run(env);
+window.usageReportFilter.applyBounds({{from: '2026-12-16', to: '2026-12-22'}});
+console.log(env.cards.cost.querySelector('i')?.textContent ?? 'none');
+"""
+    path = tmp_path / "cost-noise.cjs"
+    path.write_text(script, encoding="utf-8")
+    result = subprocess.run(
+        [NODE or "node", str(path)], check=True, capture_output=True, encoding="utf-8"
+    )
+
+    expected = html_report._delta_sub(9.45, 10.0, config["vsPrevious"])
+    assert expected.startswith("↓6%")
+    assert result.stdout.strip() == expected
+
+
+@pytest.mark.skipif(NODE is None, reason="Node.js is unavailable")
+def test_fixed_period_keeps_its_first_day_without_usage(tmp_path: Path) -> None:
+    from ui import html_report
+
+    cube = {
+        "today": "2026-12-22",
+        "date_from": "2026-12-16",
+        "dates": ["2026-12-18", "2026-12-22"],
+        "agents": [{"id": "codex", "name": "Codex"}],
+        "models": [{"name": "gpt", "cost_known": True}],
+        "projects": ["studio"],
+        "rows": [
+            [0, 0, 0, 0, 100, 0, 0, 0, 1.0, 1],
+            [1, 0, 0, 0, 100, 0, 0, 0, 1.0, 1],
+        ],
+    }
+    assert 'min="2026-12-16"' in html_report._date_filter({"cube": cube}, "en")
+    prefix = NODE_HARNESS.split("\nglobal.document = {querySelector: () => null", 1)[0]
+    script = prefix.replace("__REPORT_DAILY_CHART_JS__", json.dumps(REPORT_DAILY_CHART_JS)).replace(
+        "__REPORT_FILTER_JS__", json.dumps(REPORT_FILTER_JS)
+    )
+    script += f"""
+const cubeData = {json.dumps(cube)};
+const env = makeEnvironment(cubeData, {{}}, false, [], true);
+Object.assign(shareConfig, {html_report._share_config_json("en", interactive=True)});
+run(env);
+assert.equal(env.fromInput.value, '2026-12-16');
+const filter = window.usageReportFilter;
+assert.equal(filter.summarizeRange(env.fromInput.value, env.toInput.value).totalDays, 7);
+assert.deepEqual(filter.rangeBounds('last30'), {{from: '2026-12-16', to: '2026-12-22'}});
+
+// Reports over all history still start at the first record.
+delete cubeData.date_from;
+const all = makeEnvironment(cubeData, {{}}, false, [], true);
+Object.assign(shareConfig, {html_report._share_config_json("en", interactive=True)});
+run(all);
+assert.equal(all.fromInput.value, '2026-12-18');
+"""
+    path = tmp_path / "first-day.cjs"
+    path.write_text(script, encoding="utf-8")
+    subprocess.run([NODE or "node", str(path)], check=True, capture_output=True, text=True)

@@ -1026,6 +1026,7 @@ def test_cube_boundary_values_do_not_create_empty_indexes(
     empty = reporter.build_report_data([agent], "today")
     expected_cube: reporter.CubeReportData = {
         "today": "2026-05-21",
+        "date_from": "2026-05-21",
         "claude_activity_dates": [],
         "unknown_ledger_dates": [],
         "dates": [],
@@ -1223,6 +1224,7 @@ def test_report_cube_uses_generation_date(monkeypatch: pytest.MonkeyPatch, perio
     data = reporter.build_report_data([AgentInfo("codex", "Codex", "unused", True)], period)
 
     assert data["cube"]["today"] == "2026-11-04"
+    assert data["cube"].get("date_from") == (None if period == "all" else data["date_from"])
     assert data["date_to"] == "2026-11-04"
     if period in ("today", "month"):
         assert data["date_from"] == ("2026-11-04" if period == "today" else "2026-11-01")
@@ -1653,11 +1655,11 @@ def test_read_year_ledger_accepts_days_without_agent_versions_and_persists_new_d
     )
     assert year_data["wrapped"]["total_tokens"] == 6700
     assert reporter._YEAR_LEDGER_SCHEMA == 1
-    assert reporter._YEAR_CACHE_SCHEMA == 12
+    assert reporter._YEAR_CACHE_SCHEMA == 13
 
     persisted = json.loads(reporter.YEAR_LEDGER_PATH.read_text(encoding="utf-8"))
     assert "agent_versions" not in persisted["days"]["2026-11-01"]
-    assert persisted["days"]["2026-11-02"]["agent_versions"] == {"antigravity": 2}
+    assert persisted["days"]["2026-11-02"]["agent_versions"] == {"antigravity": 3}
     assert "agent_versions" not in reporter._read_year_ledger()["days"]["2026-11-01"]
 
 

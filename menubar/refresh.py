@@ -12,7 +12,7 @@ import asyncio
 import logging
 import os
 import time
-from collections.abc import Coroutine
+from collections.abc import Callable, Coroutine
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
@@ -47,12 +47,27 @@ logger = logging.getLogger(__name__)
 type ProjectRows = list[tuple[str, int, float | None]]
 
 
+def statusline_setup_available() -> bool:
+    try:
+        from installer import setup_hook
+
+        return setup_hook._claude_install_exists() or setup_hook.CODEX_CONFIG.exists()
+    except Exception:
+        return False
+
+
+def should_show_install_button(
+    hide_claude: bool,
+    poll_state: PollState,
+    setup_available: Callable[[], bool] = statusline_setup_available,
+) -> bool:
+    return not hide_claude and poll_state == PollState.TOKEN_ERROR and setup_available()
+
+
 class _RefreshApp(Protocol):
     language: str
     mock: bool
     tracker: UsageRateTracker
-    codex_tracker: UsageRateTracker
-    agy_tracker: UsageRateTracker
     burn_rate_trackers: dict[str, BurnRateTracker]
     latest_state: menubar_state.PopoverState
     active_panel: Any
@@ -217,10 +232,8 @@ def build_result(app: _RefreshApp, sources: RefreshSources) -> dict[str, Any]:
         codex_model = codex_result.get("codex_model", "unknown")
         codex_stale = codex_result.get("codex_stale")
         codex_credits = codex_result.get("codex_credits")
-        show_install_button = (
-            not hide_claude
-            and outcome.state == PollState.TOKEN_ERROR
-            and app._statusline_setup_available()
+        show_install_button = should_show_install_button(
+            hide_claude, outcome.state, lambda: app._statusline_setup_available()
         )
         service_statuses = (
             get_service_status(CLAUDE_STATUS),
@@ -228,7 +241,7 @@ def build_result(app: _RefreshApp, sources: RefreshSources) -> dict[str, Any]:
         )
         if not app.mock:
             service_status.write_snapshot(service_statuses)
-        group = int(app.tracker.group())
+        group = int(app.tracker.group(all_entries))
         state = menubar_state.build_popover_state(
             outcome=outcome,
             codex_rows=codex_rows,
@@ -322,6 +335,7 @@ def build_result(app: _RefreshApp, sources: RefreshSources) -> dict[str, Any]:
         state.card_order = card_order
 
     state.today_share_agy_tokens = today_share_agy_tokens
+    state.agy_quota = agy_result.quota
     if not app.mock:
         try:
             reset_notes.apply_other_notes(

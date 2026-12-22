@@ -454,6 +454,20 @@ def test_fallback_pricing_contains_expected_models() -> None:
         "cache_read_input_token_cost": 0.1e-6,
     }
     assert pricing._resolve_model_key("claude-sonnet-5", fallback) == "claude-sonnet-5"
+    assert fallback["claude-opus-5-6"] == {
+        "input_cost_per_token": 4e-6,
+        "output_cost_per_token": 20e-6,
+        "cache_creation_input_token_cost": 5e-6,
+        "cache_read_input_token_cost": 0.2e-6,
+    }
+    assert pricing._resolve_model_key("claude-opus-5-5", fallback) == "claude-opus-5-5"
+    assert fallback["claude-sonnet-5-6"] == {
+        "input_cost_per_token": 2e-6,
+        "output_cost_per_token": 10e-6,
+        "cache_creation_input_token_cost": 2.5e-6,
+        "cache_read_input_token_cost": 0.1e-6,
+    }
+    assert pricing._resolve_model_key("claude-sonnet-5-5", fallback) == "claude-sonnet-5-5"
     assert fallback["claude-haiku-5-5"] == {
         "input_cost_per_token": 0.1e-6,
         "output_cost_per_token": 0.5e-6,
@@ -1352,3 +1366,25 @@ def test_calculate_cost_caps_1h_split_at_cache_creation_total(
     entry = _entry(model="claude-opus-5", cache_creation_tokens=0, cache_creation_1h_tokens=7_765)
 
     assert pricing.calculate_cost(entry) == 0
+
+
+@pytest.mark.parametrize("invalid", ["1e309", "NaN", "-1", "true", "1" + "0" * 400])
+def test_invalid_model_price_falls_back_without_discarding_free_model(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, invalid: str
+) -> None:
+    model = "claude-opus-5-6"
+    cache_path = tmp_path / "pricing.json"
+    cache_path.write_text(
+        f'{{"{model}":{{"input_cost_per_token":{invalid},"output_cost_per_token":0}},'
+        '"free":{"input_cost_per_token":0,"output_cost_per_token":0}}',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(pricing, "CACHE_PATH", cache_path)
+    expected = pricing._fallback_pricing()[model]
+
+    assert pricing.get_pricing()[model] == expected
+    assert pricing.calculate_cost(_entry(model=model, input_tokens=1_000_000)) == pytest.approx(
+        expected["input_cost_per_token"] * 1_000_000
+    )
+    assert pricing.is_model_priced("free")
+    assert pricing.calculate_cost(_entry(model="free", input_tokens=1_000_000)) == 0

@@ -714,9 +714,9 @@ def test_load_quota_probes_after_corrupt_or_missing_cache(
     calls: list[tuple[Path, str]] = []
     quarantine = cache_quarantine.quarantine
 
-    def record_quarantine(path: Path, why: str) -> None:
+    def record_quarantine(path: Path, why: str, **kwargs: bytes) -> None:
         calls.append((path, why))
-        quarantine(path, why)
+        quarantine(path, why, **kwargs)
 
     monkeypatch.setattr(agy_quota_probe, "quarantine", record_quarantine)
     fresh = _result(datetime.now(UTC))
@@ -1962,3 +1962,86 @@ def test_probe_quota_success_clears_not_signed_in_without_checking_status(
 
     assert agy_quota_probe.probe_quota() == result
     assert not agy_quota_probe.not_signed_in()
+
+
+def test_enabled_buckets_without_ratios_stay_unknown_after_cache_round_trip() -> None:
+    from menubar import agy
+    from quota import agy_window_keeper
+    from quota.notifications import QuotaNotifier, quota_reading
+
+    result = agy_quota_probe._build_result(
+        [
+            {
+                "displayName": "Gemini Models",
+                "buckets": [{"window": "5h"}, {"window": "weekly", "remainingFraction": "?"}],
+            }
+        ]
+    )
+    assert result is not None
+    cached = agy_quota_probe._result_from_payload(agy_quota_probe._result_to_payload(result))
+    assert cached == result
+    assert cached is not None
+    assert cached.groups[0].five_hour is None
+    assert cached.groups[0].weekly is None
+    assert cached.groups[0].unknown_periods == {"session", "weekly"}
+    previous_window = agy_quota_probe.AgyQuotaWindow(100.0, "6d", 8640)
+    previous = agy_quota_probe.AgyQuotaResult(
+        [agy_quota_probe.AgyQuotaGroup(cached.groups[0].name, [], previous_window, None)],
+        cached.fetched_at,
+    )
+    assert agy_quota_probe._carry_missing_weekly(cached, previous) == cached
+    projection = agy.project_quota(cached, "en")
+    assert projection is not None and projection.stale is None
+    assert projection.session.percent_text == projection.weekly.percent_text == "--"
+    assert not QuotaNotifier().update(
+        {
+            "agy_session": quota_reading(projection.session),
+            "agy_weekly": quota_reading(projection.weekly),
+        }
+    )
+    session = projection.gemini_five_hour
+    assert not agy_window_keeper.should_ping(
+        0,
+        True,
+        None,
+        session.remaining_percent if session else None,
+        projection.stale,
+        False,
+        False,
+    )
+
+
+def test_corrupt_quota_cache_does_not_quarantine_replacement(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    cache_path = tmp_path / "quota.json"
+    quarantine_dir = tmp_path / "quarantine"
+    monkeypatch.setattr(agy_quota_probe, "CACHE_PATH", cache_path)
+    monkeypatch.setattr(cache_quarantine, "QUARANTINE_DIR", quarantine_dir)
+    cache_path.write_bytes(b"{")
+    fresh = _result(datetime.now(UTC))
+    quarantine = cache_quarantine.quarantine
+
+    def replace_then_quarantine(path: Path, reason: str, **kwargs: bytes) -> None:
+        agy_quota_probe._write_cache(fresh)
+        quarantine(path, reason, **kwargs)
+
+    with monkeypatch.context() as reader:
+        reader.setattr(agy_quota_probe, "quarantine", replace_then_quarantine)
+        assert agy_quota_probe._read_cache() is None
+
+    assert agy_quota_probe._read_cache() == fresh
+    assert not list(quarantine_dir.glob("*.bak"))
+
+
+def test_corrupt_quota_cache_too_large_to_quarantine_is_removed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    cache_path = tmp_path / "quota.json"
+    monkeypatch.setattr(agy_quota_probe, "CACHE_PATH", cache_path)
+    monkeypatch.setattr(cache_quarantine, "QUARANTINE_DIR", tmp_path / "quarantine")
+    monkeypatch.setattr(cache_quarantine, "_MAX_FILE_SIZE", 0)
+    cache_path.write_bytes(b"{")
+
+    assert agy_quota_probe._read_cache() is None
+    assert not cache_path.exists()

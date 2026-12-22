@@ -1,6 +1,6 @@
-// The host has no file locks or atomic replacement. Two conversations writing in the
-// same millisecond-scale window can still overwrite each other's changes. An interrupted
-// write can leave a damaged file; glossary operations then stop quietly without overwriting it.
+// The host has no file locks or atomic replacement, so new terms are verified right after
+// saving and once more a second later, when another host's older copy has surely landed.
+// A malformed file is left alone.
 import type { EngineInterface } from 'claude-code'
 import { clean, cleanCodeLine } from './clean'
 import { FOCUS_HISTORY_LIMIT, FOCUS_NOTE_LIMIT, USAGE_HISTORY_LIMIT } from './focus'
@@ -11,6 +11,7 @@ const emptyGlossary = (): Glossary => ({ version: 1, terms: Object.create(null) 
 const invalid = new Map<string, { length: number; hash: number; error: unknown }>()
 const valid = new Map<string, { text: string; data: Glossary }>()
 const pending = new Map<string, Promise<unknown>>()
+const RECHECK_MS = 1000
 
 function cloneGlossary(data: Glossary): Glossary {
   const terms: Record<string, Entry> = Object.create(null)
@@ -131,16 +132,45 @@ export async function updateGlossary<T>($: EngineInterface, path: string, mutate
   }
 }
 
+function recheck($: EngineInterface, path: string, rows: Record<string, Entry>): void {
+  setTimeout(() => {
+    updateGlossary($, path, data => {
+      const missing = Object.keys(rows).filter(key => !(key in data.terms))
+      for (const key of missing) data.terms[key] = rows[key]!
+      return missing.length ? true : undefined
+    }).catch(() => {})
+  }, RECHECK_MS)
+}
+
 async function writeGlossary<T>($: EngineInterface, path: string, mutate: (data: Glossary) => T | undefined): Promise<T | undefined> {
-  const data = await $.fs.exists(path)
-    ? parseGlossary(path, await $.fs.read(path))
-    : (invalid.delete(path), valid.delete(path), emptyGlossary())
-  const result = mutate(data)
-  if (result !== undefined) {
+  let data = await readGlossary($, path)
+  const originalKeys = new Set(Object.keys(data.terms))
+  let result = mutate(data)
+  if (result === undefined) return undefined
+  let added = Object.keys(data.terms).filter(key => !originalKeys.has(key))
+
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (added.length) {
+      // Reapply the mutation to the latest snapshot, preserving unrelated changes.
+      data = await readGlossary($, path)
+      const latestKeys = new Set(Object.keys(data.terms))
+      result = mutate(data)
+      if (result === undefined) return undefined
+      added = Object.keys(data.terms).filter(key => !latestKeys.has(key))
+    }
+
     const written = JSON.stringify(data)
     await $.fs.write(path, written)
-    invalid.delete(path)
-    valid.set(path, { text: written, data: cloneGlossary(data) })
+    if (!added.length) {
+      invalid.delete(path)
+      valid.set(path, { text: written, data: cloneGlossary(data) })
+      return result
+    }
+    const rows = Object.fromEntries(added.map(key => [key, data.terms[key]!]))
+    if (attempt === 0) recheck($, path, rows)
+    const saved = await readGlossary($, path)
+    if (added.every(key => key in saved.terms)) return result
+    if (attempt < 2) await new Promise(resolve => setTimeout(resolve, 20 + Math.random() * 40))
   }
   return result
 }

@@ -8,8 +8,51 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 ## [Unreleased]
 
 ### Changed
-- **The Sun Moon Lake panel shows more of the lake.** The island and pagoda sit lower, below the Claude Code card, and the cards are see-through, so the text no longer covers the scenery.
-- **Sun Moon Lake weather follows your quota.** Below 50% the sky is clear. From 50% to 90% clouds gather and a drizzle grows heavier. From 90% it rains hard, as before.
+- **The HTML report names your busiest day, week and hours.** Chart scales sit closer to your usage, and dispatch quota bars share one scale across tools.
+- **Token composition uses shades of gray.** When rereading takes the biggest share, the heading says so.
+
+### Fixed
+- **Antigravity usage goes to the right project.** Most of it was listed under a project called "Antigravity", because newer versions store the folder somewhere else. Usage with no project on record is now one gray row at the bottom, outside the ranking.
+
+## [0.35.11] - 2026-12-22
+
+### Heads-up
+- **Claude is giving you one free usage reset, but only until December 24.** Go to Settings > Usage in Claude (or `clau.de/reset`) and use it. Your 5-hour and weekly usage go back to zero, and your usual reset times stay the same. It expires at 11:59pm PT. You get one if your Pro, Max, Ultra, Team or seat-based Enterprise plan started before December 21, 10am PT, with [some exceptions](https://support.claude.com/en/articles/19096155-holiday-2026-usage-promotion). Usage on these plans also counts half until January 3, 4pm PT. The team wrote a holiday letter too: type `/letter` in Claude Code to read it.
+
+### Added
+- **Quota bars pulse while that AI is working.** You'll see it on the Claude Code, Codex and Antigravity cards when the panel is open. It stops when the task ends.
+
+### Changed
+- **The panel tells you what time a quota resets.** There's now a time such as 13:40 next to the countdown, with the date if it isn't today. With four or more cards there may be no room for it, so it's left out.
+- **The long-chat reminder waits until Claude Code is actually about to compact.** 1M models compact at around 400K tokens by default, but the status line turned red at 280K, which was far too early. You now get a yellow "Auto-compact soon" at about 320K. If you've set compaction to 1M, the reminder comes at 500K; it used to be 700K.
+- **The Rate label looks at your last 15 minutes.** It compares them with your own past 30 days. Normal means less than you usually use, Active means more, and Heavy is your busiest 10%. After 15 minutes without usage it says Idle. Every tool counts. Before, it only looked at Claude Code and tended to jump to Heavy as soon as you started.
+- **You can see more of the lake in the Sun Moon Lake panel.** The island and pagoda moved below the Claude Code card, and the cards are see-through. The weather depends on your quota: clear below 50%, then clouds and light rain, and heavy rain from 90% as before.
+- **The Windows taskbar label uses about a third of the CPU when idle.** usage checks the taskbar buttons every 8 seconds instead of every 2 while nothing moves, and stops during fullscreen. When a new button needs the space, the label can take up to 8 seconds to move.
+
+### Fixed
+- **Codex quota includes what you used on other computers and on the web.** The card only read this computer's logs, so it could be hours behind, and Refresh Now didn't help. usage now asks the Codex CLI directly (#558).
+- **Codex tokens are counted under the right model.** If one entry in a conversation didn't name its model, Astra usage could end up under Sol. usage recounts everything the first time you open it after updating, so that launch is a bit slower.
+- **When your Codex quota runs out, the card says so.** It could still show 88% after Codex had started refusing requests. The quota also disappeared for a moment while Codex compressed a session, and that's fixed too.
+- **Opus 5.6 and Sonnet 5.6 have a cost.** Without an up-to-date price table, both were counted as $0. usage now has built-in prices for them, and tables use their short names.
+- **Several Antigravity quota and notification errors are fixed.** If Google doesn't say how much is left, the card shows `--` instead of a full quota. The last minute before a reset shows your real usage. Switching accounts doesn't send a false notice, and an early reset sends one notice, not two. The quota group you pick stays picked.
+- **Report numbers stay the same after the page loads.** The 7-day report lost its comparison with the previous period, and became a 6-day report if you hadn't used anything on the first day. The 30-day report could lose its weekly change. "Other projects" flashed $0.00, and a 5.5% drop turned into "flat". The chart scale could also jump from 1.2M to 1.3M.
+- **Reports include days that were skipped.** If one tool's saved total for a day was outdated, usage left out every other tool's total for that day as well. You get those tokens back, but without a cost.
+- **"Resume work" only lists what was definitely finished.** If a commit or push failed in the middle of a long command, it was still listed as done. usage now leaves out anything it isn't sure about, so the list is a little shorter.
+- **Turning the status line on or off leaves your own Codex setup alone.** People who only use Codex could lose the items they had picked, and a Codex server of your own could be deleted if it had the same name. If you're on an older Codex and couldn't turn the switch off, you can now. usage also puts the status line script back if it goes missing.
+- **Every thinking level in the status line is translated.** `medium`, `max`, `ultra` and `persistent` were shown in English. In Japanese, `high` and `xhigh` no longer look the same.
+- **You can save the output of `usage report` to a file on Windows.** On a Traditional Chinese system it stopped at the "✓" and never wrote the report.
+
+### Small fixes
+- The Beginner Mode quiz skips broken questions, such as ones with a cut-off explanation or two identical options.
+- Beginner Mode checks twice that a new term was saved, so two conversations saving at the same moment don't lose one.
+- Clear Replies leaves automated runs such as `codex exec` and `claude -p` alone.
+- When Claude Code sends no usage details, the status line doesn't show 0% or warn about compacting at "0 / 0".
+- One bad record doesn't stop usage from reading the rest. This covers half-written Codex logs, broken model prices and empty quota replies.
+- The Rate label doesn't get stuck on Heavy after you set the clock back.
+- You get one update window, even if you leave it open for a day.
+- On Windows, hiding Claude hides its Install button too.
+- The side pane has a space after "(here)" in English and Korean.
+- Terminal tables show names with brackets, such as `demo[lab]`, in full.
 
 ## [0.35.10] - 2026-12-20
 
@@ -961,7 +1004,7 @@ The removal takes out 10,746 lines across 60 files, including 115 i18n keys in e
 
 ### Fixed
 - **The year ledger is never silently discarded.** `_read_year_ledger()` had four paths that returned an empty ledger, the worst being a `schema_version` mismatch: anyone changing a ledger field and bumping the version would have quietly zeroed every user's accumulated history, with no backup to recover from. This file exists precisely so that history survives after the raw logs rotate away, so clearing it defeats the thing it is for. Measured during development: one version bump took the local heatmap from 119 days to 36. A mismatched version now logs a warning and parses day by day anyway — `_year_day_from_json` already tolerates missing fields — and only a genuinely unreadable or structurally wrong file is moved into `~/.usage/quarantine/` before returning empty, matching what the disk cache already does.
-- **A git worktree whose main repo is bare no longer splits one project into two.** `resolve_project_name()` resolved the worktree back to its main path and took the basename, so the project name carried a `.git` suffix. `adapters/claude.py` parses paths without calling git and reported `obsidian00`, while the other three loaders went through `project_resolver` and reported `obsidian00.git`; locally that was 5997 entries against 3732, and the report listed one project twice, at 21.70% and 10.80%. The same bug sat in three layers: the resolver now strips a trailing `.git`, Codex's shard cache went from schema 4 to 5 so the 28 shards holding the old name are re-parsed, and the year ledger — which cannot be invalidated by a version bump without losing the only copy of that history — folds `X.git` back into `X` at read time instead.
+- **A git worktree whose main repo is bare no longer splits one project into two.** `resolve_project_name()` resolved the worktree back to its main path and took the basename, so the project name carried a `.git` suffix. `adapters/claude.py` parses paths without calling git and reported `my-project`, while the other three loaders went through `project_resolver` and reported `my-project.git`; locally that was 5997 entries against 3732, and the report listed one project twice, at 21.70% and 10.80%. The same bug sat in three layers: the resolver now strips a trailing `.git`, Codex's shard cache went from schema 4 to 5 so the 28 shards holding the old name are re-parsed, and the year ledger — which cannot be invalidated by a version bump without losing the only copy of that history — folds `X.git` back into `X` at read time instead.
 - **Token units no longer skip a tier when they round up.** `_fmt_tokens` picked the tier from the raw value and rounded afterwards without re-checking, so 999,950 printed as `1000.0K` and 999,950,000 as `1000.0M`.
 - **A type error in the token composition tests.** `data["summary"]` and the elements of `data["by_agent"]` are TypedDicts, so mypy rejects a loop variable used as a key; the two assertions now go through an `Any` intermediate. The lines came from the composition work and were not caught earlier because that batch had not been pushed yet.
 

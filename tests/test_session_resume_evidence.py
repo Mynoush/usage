@@ -6,6 +6,7 @@ from __future__ import annotations
 import ast
 import io
 import json
+import subprocess
 import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -339,8 +340,8 @@ def test_closeout_ignores_queries_scheduled_merges_and_ambiguous_commands(comman
 
 def test_closeout_splits_chains_outside_quotes() -> None:
     assert mod._closeout_actions(
-        'cd /repo && git tag -a v0.34.24 -m "notes; git push" ; '
-        "git tag v0.34.25 && gh pr merge 386 --merge; git push"
+        'cd /repo && git tag -a v0.34.24 -m "notes; git push" && '
+        "git tag v0.34.25 && gh pr merge 386 --merge && git push"
     ) == ["tagged v0.34.24", "tagged v0.34.25", "merged PR #386", "pushed"]
 
 
@@ -349,7 +350,28 @@ def test_closeout_skips_complex_chunks_and_keeps_unambiguous_neighbors() -> None
         'git -C "/repo with spaces" tag v1.16 -m "-l"; '
         "git tag fake | tee result.log && (git tag another-fake; git push); "
         "gh pr merge 386 --merge"
-    ) == ["tagged v1.16", "merged PR #386"]
+    ) == ["merged PR #386"]
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        ("false && git tag v9.9.9; printf 'continued\\n'", []),
+        ("git push; git status", []),
+        ("git push\ngit status", []),
+        ("git tag a; git tag b && git push", ["tagged b", "pushed"]),
+        ("git tag a && git push || true", []),
+        ("git tag a || true && git push", ["pushed"]),
+        ("git tag a && sleep 9 &", []),
+        ("git tag a && git push 2>&1 | tail -2", ["tagged a"]),
+        ("git tag a &&\n  git push;\n", ["tagged a", "pushed"]),
+        ("git push; (cd /tmp && ls)", []),
+    ],
+)
+def test_closeout_only_reports_steps_known_to_have_succeeded(
+    command: str, expected: list[str]
+) -> None:
+    assert mod._closeout_actions(command) == expected
 
 
 def test_closeout_requires_later_matching_nonfailure_results(tmp_path: Path) -> None:
@@ -578,3 +600,61 @@ def test_main_handoff_for_release_with_height_followup(
 def test_hook_source_parses_with_python39_grammar() -> None:
     path = Path(mod.__file__)
     ast.parse(path.read_text(encoding="utf-8"), filename=str(path), feature_version=(3, 9))
+
+
+@pytest.mark.parametrize(
+    ("command", "finished"),
+    [
+        ('git add a.py && git commit -q -m "fix: one"', True),
+        ("git add a.py && git commit -q -F - <<'EOF'\nfix: one\n\nbody; text\nEOF", True),
+        ("git commit -q -m \"$(cat <<'EOF'\nfix: one\nEOF\n)\" && git push", True),
+        ('false && git commit -m "fix: one"; echo done', False),
+        ("git commit -q -F - <<'EOF'\nfix: one\nEOF\ngit log -1", False),
+        ('git commit -m "fix: one" | tail -2', False),
+        ('git commit -m "fix: one"; git commit -m "fix: two"', False),
+    ],
+)
+def test_commit_is_certain_only_when_the_exit_status_covers_it(
+    command: str, finished: bool
+) -> None:
+    assert mod._commit_finished(command) is finished
+
+
+def test_unsure_commits_are_listed_only_when_git_has_them(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    path = _write_session(
+        tmp_path,
+        _message(
+            "assistant",
+            [
+                _bash('git commit -m "fix: certain"', "certain"),
+                _bash('git commit -m "fix: in history"; git status', "kept"),
+                _bash('false && git commit -m "fix: skipped"; echo done', "skipped"),
+            ],
+        ),
+        _message("user", [_tool_result("certain"), _tool_result("kept"), _tool_result("skipped")]),
+    )
+    monkeypatch.setattr(mod, "_git_subjects", lambda cwd: ["fix: in history (#12)", "other"])
+
+    report = mod._build_report(
+        path.parent, "current.jsonl", "demo", mod._load_template("en"), None, str(tmp_path)
+    )
+
+    assert "fix: certain" in report
+    assert "fix: in history" in report
+    assert "fix: skipped" not in report
+
+
+def test_git_subjects_reads_every_branch_and_survives_a_missing_repository(tmp_path: Path) -> None:
+    def git(*args: str) -> None:
+        identity = ("-c", "user.name=t", "-c", "user.email=t@example.com")
+        subprocess.run(["git", "-C", str(tmp_path), *identity, *args], check=True)
+
+    assert mod._git_subjects(str(tmp_path / "missing")) == []
+    git("init", "-q", "-b", "main")
+    git("commit", "-q", "--no-gpg-sign", "--allow-empty", "-m", "first")
+    git("switch", "-q", "-c", "side")
+    git("commit", "-q", "--no-gpg-sign", "--allow-empty", "-m", "second")
+    git("switch", "-q", "main")
+    assert set(mod._git_subjects(str(tmp_path))) == {"first", "second"}

@@ -9,6 +9,7 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import math
 import os
 import re
 import tempfile
@@ -33,7 +34,7 @@ FALLBACK_RETRY_SECONDS = 600
 MISSING_MODEL_REFRESH_SECONDS = FALLBACK_RETRY_SECONDS
 USER_AGENT = "usage/0.9"
 # The date when the hard-coded fallback table was last manually checked upstream.
-FALLBACK_PRICING_AS_OF: str = "2026-11-16"
+FALLBACK_PRICING_AS_OF: str = "2026-12-22"
 # Anthropic's official cache write/read prices relative to input pricing. These
 # are only fallbacks for missing upstream fields and may be wrong for other providers.
 CACHE_WRITE_COST_MULTIPLIER = 1.25
@@ -356,6 +357,7 @@ def _normalize_pricing(payload: Any) -> PricingTable | None:
         return None
 
     pricing: PricingTable = {}
+    rejected: list[str] = []
     for model, raw_info in payload.items():
         if not isinstance(model, str) or not isinstance(raw_info, dict):
             continue
@@ -368,12 +370,26 @@ def _normalize_pricing(payload: Any) -> PricingTable | None:
             "cache_read_input_token_cost",
         ):
             value = raw_info.get(key)
-            if isinstance(value, int | float):
-                info[key] = float(value)
+            if not isinstance(value, int | float):
+                continue
+            try:
+                number = float(value)
+            except OverflowError:
+                rejected.append(model)
+                break
+            if isinstance(value, bool) or not math.isfinite(number) or number < 0:
+                rejected.append(model)
+                break
+            info[key] = number
+        else:
+            if info:
+                pricing[model] = info
 
-        if info:
-            pricing[model] = info
-
+    if pricing and rejected:
+        fallback = _fallback_pricing()
+        for model in rejected:
+            if (fallback_key := _resolve_model_key(model, fallback)) is not None:
+                pricing[model] = fallback[fallback_key]
     return pricing or None
 
 
@@ -490,6 +506,12 @@ def _fallback_pricing() -> PricingTable:
             "cache_creation_input_token_cost": 5e-6,
             "cache_read_input_token_cost": 0.2e-6,
         },
+        "claude-opus-5-6": {
+            "input_cost_per_token": 4e-6,
+            "output_cost_per_token": 20e-6,
+            "cache_creation_input_token_cost": 5e-6,
+            "cache_read_input_token_cost": 0.2e-6,
+        },
         "claude-sonnet-4": {
             "input_cost_per_token": 3e-6,
             "output_cost_per_token": 15e-6,
@@ -515,6 +537,12 @@ def _fallback_pricing() -> PricingTable:
             "cache_read_input_token_cost": 0.2e-6,
         },
         "claude-sonnet-5-5": {
+            "input_cost_per_token": 2e-6,
+            "output_cost_per_token": 10e-6,
+            "cache_creation_input_token_cost": 2.5e-6,
+            "cache_read_input_token_cost": 0.1e-6,
+        },
+        "claude-sonnet-5-6": {
             "input_cost_per_token": 2e-6,
             "output_cost_per_token": 10e-6,
             "cache_creation_input_token_cost": 2.5e-6,

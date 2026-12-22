@@ -15,6 +15,30 @@ const DAY = 86_400_000
 const term = (name: string) => ({ term: name, plain: 'A simple explanation', example: 'A short example' })
 const entry = (name: string, known = false) => ({ ...term(name), known, seen_count: 1, first_seen: 123 })
 
+test('a concurrent overwrite of a newly added term is merged and retried', async () => {
+  const f = fake()
+  const originalWrite = f.$.fs.write
+  let writes = 0
+  f.$.fs.write = (async (path: string, text: string) => {
+    await originalWrite(path, text)
+    if (path === PATH && ++writes === 1) {
+      f.files.set(PATH, JSON.stringify({ version: 1, terms: { branch: entry('Branch') } }))
+    }
+  }) as EngineInterface['fs']['write']
+
+  expect(await record(f.$, PATH, [term('Commit')])).toEqual([term('Commit')])
+  expect(Object.keys((await readGlossary(f.$, PATH)).terms).sort()).toEqual(['branch', 'commit'])
+  expect(writes).toBe(2)
+})
+
+test('a term overwritten after the first check is put back a second later', async () => {
+  const f = fake()
+  expect(await record(f.$, PATH, [term('Commit')])).toEqual([term('Commit')])
+  f.files.set(PATH, JSON.stringify({ version: 1, terms: { branch: entry('Branch') } }))
+  await new Promise(resolve => setTimeout(resolve, 1200))
+  expect(Object.keys(JSON.parse(f.files.get(PATH)!).terms).sort()).toEqual(['branch', 'commit'])
+})
+
 test('typed terms use ASCII word boundaries, normalization and CJK substrings', () => {
   for (const text of ['PR搞定', 'open a PR', ' pr ', 'improper PR']) expect(userTyped(' PR ', text)).toBe(true)
   for (const text of ['decision', 'CI_job', 'job_CI', 'CI2', '2CI']) expect(userTyped('CI', text)).toBe(false)

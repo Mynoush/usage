@@ -10,11 +10,16 @@ from __future__ import annotations
 
 import argparse
 import sys
+from contextlib import suppress
 from typing import Any, cast
 
 from adapters.registry import detect_agents
 from analyzer.reporter import build_report_data
+from loaders import agy_loader, codex_loader, codex_reset_credits, history_loader
 from ui.html_report import save_and_open
+
+# A probe normally takes about a second; offline, open the report with the last reading.
+_CODEX_QUOTA_TIMEOUT_SECONDS = 5
 
 
 def main(argv: list[str]) -> int:
@@ -27,6 +32,9 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--default-range")
     parser.add_argument("--language")
     args = parser.parse_args(argv)
+    # The app may have asked up to 30 minutes ago, and a saved report never updates itself.
+    with suppress(Exception):
+        codex_reset_credits.load(force=True, timeout=_CODEX_QUOTA_TIMEOUT_SECONDS)
     try:
         data = build_report_data(detect_agents(), args.period)
         options = {"language": args.language}
@@ -34,6 +42,10 @@ def main(argv: list[str]) -> int:
             options["default_range"] = args.default_range
         saved = save_and_open(data, **options)
         print(saved)
+        # The loaders save at most every few minutes, so this process would exit with most
+        # of what it just parsed unsaved, and the next report would parse it all again.
+        for loader in (history_loader, codex_loader, agy_loader):
+            loader.flush_caches_on_terminate()
     except Exception as exc:
         print(f"{type(exc).__name__}: {exc}", file=sys.stderr)
         return 1

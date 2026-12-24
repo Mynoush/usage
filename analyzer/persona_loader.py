@@ -15,9 +15,14 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from analyzer import report_habits_cache, session_titles
 from loaders.claude_paths import claude_config_dirs
 from loaders.jsonl_utils import iter_jsonl_dicts
-from usage_common.project_resolver import project_from_encoded_path, resolve_project_name
+from usage_common.project_resolver import (
+    project_from_encoded_path,
+    resolve_conversation_project,
+    resolve_project_name,
+)
 from usage_common.time_utils import parse_optional_iso8601_utc
 
 logger = logging.getLogger(__name__)
@@ -68,6 +73,7 @@ class PersonaProfile:
 class ReportProfile:
     hour_histogram: list[int]
     recent_titles: list[str]
+    titles_by_session: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -127,29 +133,81 @@ def _load_report_profile_uncached(days_back: int) -> ReportProfile:
     cutoff = datetime.now(UTC) - timedelta(days=max(0, days_back))
 
     if any(path.is_dir() for path in _claude_projects_dirs()):
+        cached = report_habits_cache.load()
+        changed = False
         for jsonl_path in _recent_jsonl_paths(cutoff.timestamp()):
             try:
-                for data in iter_jsonl_dicts(jsonl_path, errors="replace"):
-                    parsed = _parse_metadata_line(data)
-                    if parsed is None:
-                        continue
-                    _record_session_title(parsed, titles_by_session)
-                    if _record_message_hour(parsed, cutoff, histogram):
-                        _record_session_message_time(parsed, session_last_message_at)
+                stat = jsonl_path.stat()
+                habits = cached.get(str(jsonl_path))
+                if habits is None or (habits.mtime, habits.size) != (stat.st_mtime, stat.st_size):
+                    habits = _read_file_habits(jsonl_path, stat.st_mtime, stat.st_size)
+                    cached[str(jsonl_path)] = habits
+                    changed = True
+                if not _add_cached_hours(habits, cutoff, histogram):
+                    _add_exact_hours(jsonl_path, cutoff, histogram)
             except OSError as exc:
                 logger.warning("failed to read Claude project log %s: %s", jsonl_path, exc)
+                continue
+            titles_by_session.update(habits.titles)
+            for session_id, text in habits.last_message_at.items():
+                last = datetime.fromisoformat(text)
+                current = session_last_message_at.get(session_id)
+                if last >= cutoff and (current is None or last > current):
+                    session_last_message_at[session_id] = last
+        kept = {path: habits for path, habits in cached.items() if Path(path).exists()}
+        if changed or len(kept) != len(cached):
+            report_habits_cache.save(kept)
 
     return ReportProfile(
         hour_histogram=histogram,
         recent_titles=_recent_unique_titles(titles_by_session, session_last_message_at),
+        titles_by_session=titles_by_session,
     )
 
 
-def _record_session_title(parsed: _MetadataLine, titles_by_session: dict[str, str]) -> None:
-    if parsed.session_id:
-        title = parsed.title.strip()
-        if parsed.type == "ai-title" and title:
-            titles_by_session[parsed.session_id] = title
+def _read_file_habits(jsonl_path: Path, mtime: float, size: int) -> report_habits_cache.FileHabits:
+    habits = report_habits_cache.FileHabits(mtime=mtime, size=size)
+    for data in iter_jsonl_dicts(jsonl_path, errors="replace"):
+        parsed = _parse_metadata_line(data)
+        if parsed is None:
+            continue
+        _record_session_title(parsed, jsonl_path, habits.titles)
+        if parsed.timestamp is not None and parsed.type in {"user", "assistant"}:
+            habits.add_message(parsed.timestamp, parsed.session_id)
+    return habits
+
+
+def _add_cached_hours(
+    habits: report_habits_cache.FileHabits, cutoff: datetime, histogram: list[int]
+) -> bool:
+    """Add the file's messages; return False when the cutoff falls inside one of its slots."""
+    cutoff_slot, past_slot_start = divmod(cutoff.timestamp(), report_habits_cache.SLOT_SECONDS)
+    if past_slot_start and str(int(cutoff_slot)) in habits.slots:
+        return False
+    for slot, count in habits.slots.items():
+        if int(slot) >= cutoff_slot:
+            start = datetime.fromtimestamp(int(slot) * report_habits_cache.SLOT_SECONDS, UTC)
+            histogram[start.astimezone().hour] += count
+    return True
+
+
+def _add_exact_hours(jsonl_path: Path, cutoff: datetime, histogram: list[int]) -> None:
+    for data in iter_jsonl_dicts(jsonl_path, errors="replace"):
+        parsed = _parse_metadata_line(data)
+        if parsed is not None:
+            _record_message_hour(parsed, cutoff, histogram)
+
+
+def _record_session_title(
+    parsed: _MetadataLine, jsonl_path: Path, titles_by_session: dict[str, str]
+) -> None:
+    if parsed.type != "ai-title" or not parsed.session_id or not parsed.title.strip():
+        return
+    title = session_titles.without_images(parsed.title)
+    if not title and parsed.session_id not in titles_by_session:
+        title = session_titles.first_request(jsonl_path)
+    if title:
+        titles_by_session[parsed.session_id] = title
 
 
 def _record_message_hour(parsed: _MetadataLine, cutoff: datetime, histogram: list[int]) -> bool:
@@ -200,14 +258,19 @@ def _load_profile_uncached(days_back: int) -> PersonaProfile:
     for jsonl_path in jsonl_paths:
         current_turn: _UserTurn | None = None
         try:
-            fallback_project = _project_from_path(jsonl_path)
+            projects_dir = _projects_dir_for_path(jsonl_path)
+            fallback_project = (
+                project_from_encoded_path(jsonl_path, projects_dir)
+                if projects_dir is not None
+                else "unknown"
+            )
             for data in iter_jsonl_dicts(jsonl_path, errors="replace"):
                 parsed = _parse_metadata_line(data)
                 if parsed is None:
                     continue
 
                 session_id = parsed.session_id
-                _record_session_title(parsed, titles_by_session)
+                _record_session_title(parsed, jsonl_path, titles_by_session)
                 timestamp = parsed.timestamp
                 is_recent = timestamp is not None and timestamp >= cutoff
                 if parsed.type == "assistant":
@@ -253,7 +316,11 @@ def _load_profile_uncached(days_back: int) -> PersonaProfile:
                     total_messages += 1
 
                 if session_id and is_message:
-                    project = _project_from_cwd(parsed.cwd) or fallback_project
+                    project = (
+                        resolve_conversation_project(parsed.cwd, jsonl_path, projects_dir)
+                        if projects_dir is not None
+                        else (_project_from_cwd(parsed.cwd) or fallback_project)
+                    )
                     sessions_by_project.setdefault(project, set()).add(session_id)
                     message_sessions.add(session_id)
                     _record_session_message_time(parsed, session_last_message_at)
@@ -477,14 +544,21 @@ def _project_from_cwd(cwd: str) -> str:
     return resolve_project_name(cwd)
 
 
-def _project_from_path(jsonl_path: Path) -> str:
+def _projects_dir_for_path(jsonl_path: Path) -> Path | None:
     for projects_dir in _claude_projects_dirs():
         try:
             jsonl_path.relative_to(projects_dir)
         except ValueError:
             continue
-        return project_from_encoded_path(jsonl_path, projects_dir)
-    return "unknown"
+        return projects_dir
+    return None
+
+
+def _project_from_path(jsonl_path: Path) -> str:
+    projects_dir = _projects_dir_for_path(jsonl_path)
+    if projects_dir is None:
+        return "unknown"
+    return project_from_encoded_path(jsonl_path, projects_dir)
 
 
 def _recent_unique_titles(

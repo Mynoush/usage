@@ -7,12 +7,61 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed
+- **The report shows your latest Codex quota.** It could be up to 30 minutes behind if you also use Codex on another computer. The report now checks before it opens, which takes about a second.
+- **Codex quota no longer disappears while Codex is writing its log.** A half-written last line used to hide the quota from that whole conversation.
+- **Codex usage keeps its model name when Codex's database doesn't have one.** It used to show as "unknown".
+- **The Antigravity card stays when the connection drops partway.** It keeps showing the last numbers it had.
+- **Antigravity quota updates again after your computer's clock is set back.** The old numbers used to stay until the clock caught up.
+- **The Antigravity card finds the command-line tool where Windows installs it.** The card could stay hidden before.
+- **Starting the 5-hour Antigravity window automatically works with Homebrew installs.** It also waits 5 more minutes, so it no longer starts just before the old window ends.
+- **Codex weekly quota shows in the right place when it's your only limit.** It could appear as the 5-hour quota.
+- **Codex quota stays visible when you hit the limit.** Codex sometimes sends an empty reading at that moment, which used to blank the numbers.
+- **An old "limit reached" no longer hides newer Codex numbers.** It now expires along with its 5-hour or weekly window.
+- **A file that can't be read for a moment no longer costs you history.** Codex usage and the yearly record are read again next time instead of being counted as zero or set aside.
+- **The report's yearly section updates after midnight, and when you start using another AI tool.** It could lag by up to 6 hours.
+- **Antigravity no longer asks you to sign in again after a brief network problem.**
+- **The 5-hour Antigravity window no longer starts by itself when the weekly quota is used up.**
+- **Quota reminders keep working in conversations longer than a week.** They could miss an account switch or the end of a service incident, or repeat the opening overview.
+
+## [0.36.0] - 2026-12-24
+
+### Heads-up
+- **🎄 Merry Christmas!** Thank you for using usage this year, and happy holidays.
+- **Use your free Claude usage reset by December 24, 11:59pm PT, or it's gone.** Go to Settings > Usage in Claude (or `clau.de/reset`) and use it. Your 5-hour and weekly usage go back to zero, and your usual reset times stay the same. There's only one, so if you've used it, you won't get another. Not everyone has one; [see who gets it](https://support.claude.com/en/articles/19096155-holiday-2026-usage-promotion). Usage on eligible paid plans also counts half until January 3, 4pm PT, with nothing to turn on.
+
+### Added
+- **There's a new Shoji panel.** The panel is a paper door, and the lacquered part of each wooden bar is the quota you've used. The sky behind it follows the time of day. While an AI is working, a lamp lights up and a crane flies past. The paper turns red when a quota is nearly gone.
+
 ### Changed
-- **The HTML report names your busiest day, week and hours.** Chart scales sit closer to your usage, and dispatch quota bars share one scale across tools.
-- **Token composition uses shades of gray.** When rereading takes the biggest share, the heading says so.
+- **The HTML report has a new layout and opens with your weekly quota.** The first line tells you how much you've used, when it resets, and which project used the most. Text is larger, and each main project keeps one color throughout. The colors are adapted from [Flexoki](https://github.com/kepano/flexoki).
+- **The report shows which projects and conversations used your weekly quota.** Work that Claude hands to Codex or Antigravity counts toward the original project. For work done in temp folders, this covers the last 7 days. Project shares are estimates.
+- **Pick a date range once and the whole report follows.** Choose today, 7 days, 30 days, all, or your own dates. Older quotas aren't on record, so longer ranges still show this week's quota. The yearly sections at the bottom don't change.
+- **The report compares you with your usual usage.** Today is compared with the average of the past 14 days, and 7 days with the average of the previous four weeks. It used to compare an unfinished day with all of yesterday.
+- **The report is shorter.** Two usage charts are now one, and the insights and "What you worked on" lists are gone. Projects under 1% are grouped as "Other projects".
+- **Sharing a report shows you the picture first.** You can save it or copy it. If you hide project names, the picture says "Project 1", "Project 2" and so on.
+- **The Black Hole panel has a space battle.** While an AI is working, its fighter takes off after an enemy ship: orange for Claude, blue for Codex, gold for Antigravity. The black hole looks more realistic too.
+- **Snow Village shows your weekly quota as lit windows.** Each quota card has a row of cottages below it. Four lit windows mean plenty is left, and fewer lights mean less. While an AI is working, the chimney smokes and Snow White and the dwarfs walk by.
+- **Quota bars no longer pulse on the Shoji, Black Hole and Snow Village panels.** Their own animations already show which AI is working, and pulsing bars made them too busy. Bars still pulse on the other panels, and on Snow Village's compact cards, which have no walkers.
+- **The Windows 95, Vintage Newspaper and Cloud Observation panels look better and are easier to read.** Windows 95 has black numbers, Vintage Newspaper has a paper grain, and Cloud Observation has 3D clouds and darker text.
 
 ### Fixed
-- **Antigravity usage goes to the right project.** Most of it was listed under a project called "Antigravity", because newer versions store the folder somewhere else. Usage with no project on record is now one gray row at the bottom, outside the ranking.
+These went wrong in older versions and are fixed once you update.
+
+- **Switching Claude accounts no longer shows a false "Reset early".** Conversations left open from before the switch made usage mistake the old account's quota for the new one's.
+- **The HTML report opens much faster.** Older versions reread every conversation each time; now only the ones that changed are read. With 11 GB of Claude logs, our test went from about a minute to under 10 seconds. The first time after updating still takes longer.
+- **The report's date buttons work on Windows.** In older versions, changing the dates did nothing if you had opened the report from the panel.
+- **Opening the report from Yesterday shows yesterday.** On a Mac it used to jump to this month.
+- **Usage goes to the right project.** Older versions put a lot of Antigravity usage under a project called "Antigravity", and listed temp folders as projects. Usage that can't be matched is now one gray row at the bottom.
+- **The numbers in the report are more accurate.** The daily average is no longer too low, totals agree everywhere, and last week's quota doesn't linger after a reset.
+- **Conversations that start with a screenshot have a readable name.** They were listed as "Image #22 screenshot". The report now uses the first thing you typed.
+- **The health check in Claude Code no longer calls long conversations wasteful.** You'll see the same kind of reminder at most once every 7 days.
+- **You're told when a report has been saved.** The share window used to close without a word. Non-English names also open correctly in Excel.
+
+### Small fixes
+- Usage charts start on the first day with data, and numbers no longer cover the next bar.
+- The Felt panel's project card doesn't flash when an AI starts or stops working.
+- The report's date buttons are translated into Japanese, Korean and Simplified Chinese.
 
 ## [0.35.11] - 2026-12-22
 
@@ -27,31 +76,32 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 - **The long-chat reminder waits until Claude Code is actually about to compact.** 1M models compact at around 400K tokens by default, but the status line turned red at 280K, which was far too early. You now get a yellow "Auto-compact soon" at about 320K. If you've set compaction to 1M, the reminder comes at 500K; it used to be 700K.
 - **The Rate label looks at your last 15 minutes.** It compares them with your own past 30 days. Normal means less than you usually use, Active means more, and Heavy is your busiest 10%. After 15 minutes without usage it says Idle. Every tool counts. Before, it only looked at Claude Code and tended to jump to Heavy as soon as you started.
 - **You can see more of the lake in the Sun Moon Lake panel.** The island and pagoda moved below the Claude Code card, and the cards are see-through. The weather depends on your quota: clear below 50%, then clouds and light rain, and heavy rain from 90% as before.
-- **The Windows taskbar label uses about a third of the CPU when idle.** usage checks the taskbar buttons every 8 seconds instead of every 2 while nothing moves, and stops during fullscreen. When a new button needs the space, the label can take up to 8 seconds to move.
+- **The Windows taskbar label uses about a third of the CPU when idle.** When the taskbar is nearly full and you open another window, the label can take a few seconds to make room.
 
 ### Fixed
-- **Codex quota includes what you used on other computers and on the web.** The card only read this computer's logs, so it could be hours behind, and Refresh Now didn't help. usage now asks the Codex CLI directly (#558).
-- **Codex tokens are counted under the right model.** If one entry in a conversation didn't name its model, Astra usage could end up under Sol. usage recounts everything the first time you open it after updating, so that launch is a bit slower.
-- **When your Codex quota runs out, the card says so.** It could still show 88% after Codex had started refusing requests. The quota also disappeared for a moment while Codex compressed a session, and that's fixed too.
-- **Opus 5.6 and Sonnet 5.6 have a cost.** Without an up-to-date price table, both were counted as $0. usage now has built-in prices for them, and tables use their short names.
-- **Several Antigravity quota and notification errors are fixed.** If Google doesn't say how much is left, the card shows `--` instead of a full quota. The last minute before a reset shows your real usage. Switching accounts doesn't send a false notice, and an early reset sends one notice, not two. The quota group you pick stays picked.
-- **Report numbers stay the same after the page loads.** The 7-day report lost its comparison with the previous period, and became a 6-day report if you hadn't used anything on the first day. The 30-day report could lose its weekly change. "Other projects" flashed $0.00, and a 5.5% drop turned into "flat". The chart scale could also jump from 1.2M to 1.3M.
-- **Reports include days that were skipped.** If one tool's saved total for a day was outdated, usage left out every other tool's total for that day as well. You get those tokens back, but without a cost.
-- **"Resume work" only lists what was definitely finished.** If a commit or push failed in the middle of a long command, it was still listed as done. usage now leaves out anything it isn't sure about, so the list is a little shorter.
-- **Turning the status line on or off leaves your own Codex setup alone.** People who only use Codex could lose the items they had picked, and a Codex server of your own could be deleted if it had the same name. If you're on an older Codex and couldn't turn the switch off, you can now. usage also puts the status line script back if it goes missing.
-- **Every thinking level in the status line is translated.** `medium`, `max`, `ultra` and `persistent` were shown in English. In Japanese, `high` and `xhigh` no longer look the same.
-- **You can save the output of `usage report` to a file on Windows.** On a Traditional Chinese system it stopped at the "✓" and never wrote the report.
+These went wrong in older versions and are fixed once you update.
+
+- **Codex quota no longer misses what you used on other computers and on the web.** Older versions only read this computer's logs, so the number could be hours behind, and Refresh Now didn't help (#558).
+- **When your Codex quota runs out, the card says so.** It could stay at 88% when Codex had already stopped working. The quota also disappeared for a moment at times.
+- **Codex usage no longer lands on the wrong model.** For example, Astra usage could be counted as Sol. The first launch after updating recounts everything, so it takes a bit longer.
+- **Opus 5.6 and Sonnet 5.6 no longer cost $0.** This happened when usage didn't have an up-to-date price table.
+- **Antigravity quota and notifications are more accurate.** When the amount left is unknown, the card shows `--` instead of a full quota. Switching accounts doesn't send a false notice, and an early reset sends only one. The quota group you pick stays picked.
+- **Report numbers no longer change after the page opens.** They could turn into different numbers once loading finished, such as "down 5.5%" becoming "flat". A 7-day report could also shrink to 6 days.
+- **Reports include usage that was missing on some days.** Older versions left out some tools on those days. You get the tokens back, but without a cost.
+- **"Resume work" no longer lists failed work as done.** A failed push, for example, could show up as finished. Anything uncertain is now left out, so the list is a little shorter.
+- **Turning the status line on or off no longer touches your own Codex setup.** Older versions could lose the items you had picked, or delete a server of yours with the same name. If you're on an older Codex and couldn't turn the status line off, you can now.
+- **Every thinking level in the status line is translated.** `medium`, `max`, `ultra` and `persistent` used to be in English. In Japanese, `high` and `xhigh` no longer look the same.
+- **You can save the output of `usage report` to a file on Windows.** On Traditional Chinese Windows it used to stop partway with an error.
 
 ### Small fixes
-- The Beginner Mode quiz skips broken questions, such as ones with a cut-off explanation or two identical options.
-- Beginner Mode checks twice that a new term was saved, so two conversations saving at the same moment don't lose one.
-- Clear Replies leaves automated runs such as `codex exec` and `claude -p` alone.
-- When Claude Code sends no usage details, the status line doesn't show 0% or warn about compacting at "0 / 0".
-- One bad record doesn't stop usage from reading the rest. This covers half-written Codex logs, broken model prices and empty quota replies.
-- The Rate label doesn't get stuck on Heavy after you set the clock back.
-- You get one update window, even if you leave it open for a day.
+- The Beginner Mode quiz no longer shows broken questions, such as a cut-off explanation or two identical options.
+- Beginner Mode no longer loses a new term when two conversations are open.
+- Clear Replies no longer affects automated runs such as `codex exec` and `claude -p`.
+- The status line no longer shows 0% or "0 / 0" when there's no usage data.
+- One damaged record no longer hides the rest of your usage.
+- The Rate label no longer gets stuck on Heavy after you set the clock back.
+- Leaving the update window open no longer brings up a second one.
 - On Windows, hiding Claude hides its Install button too.
-- The side pane has a space after "(here)" in English and Korean.
 - Terminal tables show names with brackets, such as `demo[lab]`, in full.
 
 ## [0.35.10] - 2026-12-20

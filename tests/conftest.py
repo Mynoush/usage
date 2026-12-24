@@ -91,12 +91,19 @@ def _isolate_muse_sessions(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> N
 @pytest.fixture(autouse=True)
 def _isolate_user_state_paths(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[None]:
     """Keep shared startup workers out of the user's real config directories."""
-    from analyzer import diagnosis_snapshot, history_persist, reporter, subscription, usage_snapshot
+    from analyzer import (
+        diagnosis_snapshot,
+        history_persist,
+        report_habits_cache,
+        reporter,
+        subscription,
+        usage_snapshot,
+    )
     from installer import claude_pane, session_hooks, setup_hook
-    from loaders import cache_quarantine, codex_reset_credits, history_loader
+    from loaders import cache_quarantine, claude_scratchpads, codex_reset_credits, history_loader
     from menubar import reset_notifications
     from quota import early_reset, model_registry, quota_snapshot
-    from usage_common import prefs, pricing, service_status
+    from usage_common import prefs, pricing, project_resolver, service_status
     from usage_hooks import usage_quota_aware, usage_session_resume
 
     state_dir = tmp_path / "user-state"
@@ -104,6 +111,13 @@ def _isolate_user_state_paths(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -
     monkeypatch.setattr(
         history_loader, "HISTORY_CACHE_PATH", state_dir / "history_jsonl_cache.json"
     )
+    monkeypatch.setattr(
+        claude_scratchpads, "SCRATCHPAD_CACHE_PATH", state_dir / "scratchpad_projects.json"
+    )
+    claude_scratchpads._reset_cache()
+    project_resolver.resolve_project_name.cache_clear()
+    project_resolver._resolve_project_name.cache_clear()
+    project_resolver.resolve_conversation_project.cache_clear()
     monkeypatch.setattr(setup_hook, "HOOK_TARGET", state_dir / "claude" / "usage-statusline.py")
     monkeypatch.setattr(
         setup_hook, "FORWARDER_TARGET", state_dir / "claude" / "usage-statusline-forwarder.py"
@@ -111,6 +125,9 @@ def _isolate_user_state_paths(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -
     monkeypatch.setattr(history_persist, "STATE_PATH", state_dir / "history_persist_state.json")
     monkeypatch.setattr(history_persist, "_schedule_next_locked", lambda _delay: None)
     monkeypatch.setattr(history_persist, "detect_agents", lambda: [])
+    monkeypatch.setattr(
+        report_habits_cache, "HABITS_CACHE_PATH", state_dir / "report_habits_cache.json"
+    )
     monkeypatch.setattr(reporter, "YEAR_LEDGER_PATH", state_dir / "year_ledger.json")
     monkeypatch.setattr(reporter, "YEAR_CACHE_PATH", state_dir / "year_cache.json")
     monkeypatch.setattr(cache_quarantine, "QUARANTINE_DIR", state_dir / "quarantine")
@@ -185,6 +202,10 @@ def _isolate_user_state_paths(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -
         ),
     )
     yield
+    claude_scratchpads._reset_cache()
+    project_resolver.resolve_project_name.cache_clear()
+    project_resolver._resolve_project_name.cache_clear()
+    project_resolver.resolve_conversation_project.cache_clear()
     # Wait for any credit probe before restoring the paths and CLI lookup.
     if (pending := codex_reset_credits._active_probe) is not None:
         pending.result(timeout=3)

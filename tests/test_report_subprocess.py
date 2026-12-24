@@ -20,6 +20,7 @@ from typing import Any
 import pytest
 
 from installer import claude_pane
+from loaders import codex_reset_credits
 from usage_app import report, self_command
 
 
@@ -120,6 +121,45 @@ def test_report_main_passes_arguments_and_prints_path(
     captured = capsys.readouterr()
     assert captured.out.splitlines()[-1] == "~/.usage-reports/分析.html"
     assert captured.err == ""
+
+
+def test_report_main_saves_parsed_logs_after_opening(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[str] = []
+    monkeypatch.setattr(report, "detect_agents", lambda: [])
+    monkeypatch.setattr(report, "build_report_data", lambda *_args: {})
+
+    def opened(*_args: Any, **_kwargs: Any) -> str:
+        calls.append("opened")
+        return "report.html"
+
+    monkeypatch.setattr(report, "save_and_open", opened)
+    for name in ("history_loader", "codex_loader", "agy_loader"):
+        monkeypatch.setattr(
+            getattr(report, name),
+            "flush_caches_on_terminate",
+            lambda name=name: calls.append(name),
+        )
+    assert report.main(["--period", "all"]) == 0
+    assert calls == ["opened", "history_loader", "codex_loader", "agy_loader"]
+
+
+@pytest.mark.parametrize("probe_fails", [False, True])
+def test_report_main_refreshes_codex_quota_before_building(
+    monkeypatch: pytest.MonkeyPatch, probe_fails: bool
+) -> None:
+    calls: list[Any] = []
+
+    def load(**kwargs: Any) -> None:
+        calls.append(kwargs)
+        if probe_fails:
+            raise OSError("cache is read-only")
+
+    monkeypatch.setattr(codex_reset_credits, "load", load)
+    monkeypatch.setattr(report, "detect_agents", lambda: [])
+    monkeypatch.setattr(report, "build_report_data", lambda *_args: calls.append("built"))
+    monkeypatch.setattr(report, "save_and_open", lambda *_args, **_kwargs: "report.html")
+    assert report.main(["--period", "all"]) == 0
+    assert calls == [{"force": True, "timeout": 5}, "built"]
 
 
 @pytest.mark.parametrize("stage", ["detect_agents", "build_report_data", "save_and_open"])
@@ -265,7 +305,14 @@ def test_macos_report_subprocess_result(
 
 @pytest.mark.parametrize(
     "project_range,period",
-    [("1d", "today"), ("7d", "last7"), ("30d", "last30"), ("all", "all"), ("unknown", "month")],
+    [
+        ("1d", "today"),
+        ("yesterday", "yesterday"),
+        ("7d", "last7"),
+        ("30d", "last30"),
+        ("all", "all"),
+        ("unknown", "month"),
+    ],
 )
 @pytest.mark.parametrize("frozen", [False, True])
 def test_windows_report_subprocess_arguments(
@@ -284,7 +331,9 @@ def test_windows_report_subprocess_arguments(
 
     def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         arguments = argv[1:] if frozen else _bootstrap_arguments(argv)[1:]
-        assert arguments == ["report", "--period", period, "--language", "zh-TW"]
+        # One day of data would leave the page's date buttons with nothing to show.
+        dates = ["--period", "all", "--default-range", period]
+        assert arguments == ["report", *dates, "--language", "zh-TW"]
         expected = dict(capture_output=True, text=True, encoding="utf-8", timeout=600)
         if frozen:
             expected["creationflags"] = 0x08000000

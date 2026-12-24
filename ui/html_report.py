@@ -9,7 +9,6 @@ from __future__ import annotations
 import base64
 import html
 import math
-import json
 import os
 import re
 import csv
@@ -24,6 +23,7 @@ from io import StringIO
 from pathlib import Path
 from typing import Any, Mapping, cast
 
+from analyzer.usual_day import usual_day
 from analyzer.reporter import (
     AgentReportRow,
     DailyTrendPoint,
@@ -34,6 +34,7 @@ from usage_common.i18n import _t as _i18n_t, packaged_resource_path
 from usage_common.usage_lang import detect_lang
 from usage_common.subprocess_utils import hidden_console_kwargs
 from ui.report_charts import (
+    WEEKLY_CHART_MIN_DAYS,
     format_axis_tokens,
     format_percent,
     half_up,
@@ -45,17 +46,30 @@ from ui.report_charts import (
     render_lane,
     render_share_bar,
     weekly_scale,
+    script_json,
 )
+from ui.report_colors import REST_COLOR, project_color, project_slots, tool_color
 from ui.report_daily_chart import (
     REPORT_DAILY_CHART_JS,
+    daily_chart_days,
+    daily_usage,
+    first_token_date,
+    recorded_days,
     pricing_usage,
     render_daily_chart,
     render_daily_chart_toggle,
     render_pricing_section,
 )
-from ui.report_filter import REPORT_FILTER_JS
-from ui.report_ledger import format_pct, render_ledger
+from ui.report_filter import REPORT_FILTER_JS, SHOWN_PROJECTS
+from ui.report_quota import (
+    REPORT_QUOTA_JS,
+    quota_config,
+    quota_data_node,
+    render_quota_lead,
+    render_quota_sections,
+)
 from ui.report_scripts import HTML_TO_IMAGE_UMD, REPORT_JS_TEMPLATE, REPORT_THEME_INIT_JS
+from ui.report_share import REPORT_SHARE_JS, picture_config, render_share_dialog
 from ui.report_styles import REPORT_CSS
 
 
@@ -118,7 +132,6 @@ def _section(
     fixed_label: str = "",
     dynamic_title: bool = False,
     title_action: str = "",
-    before_prompt: str = "",
 ) -> str:
     classes = "section" if not class_name else f"section {class_name}"
     if fixed_label or dynamic_title:
@@ -128,10 +141,9 @@ def _section(
     else:
         title_html = html.escape(title)
     title_html += title_action
-    before_prompt_html = f"      {before_prompt}\n" if before_prompt else ""
     return f"""
     <section class="{classes}">
-{before_prompt_html}      <div class="prompt"><span>[usage]&gt;</span> {title_html}</div>
+      <div class="prompt"><span>[usage]&gt;</span> {title_html}</div>
       <div class="rule" aria-hidden="true">────────────────────────────────────────────────────────</div>
       {body}
     </section>
@@ -196,7 +208,15 @@ def _report_heading(data: Mapping[str, Any], lang: str, kind: str) -> tuple[str,
         peak = _peak_day(daily)
         start = data.get("date_from", daily[0]["date"] if daily else "")
         end = data.get("date_to", daily[-1]["date"] if daily else "")
-        if start != end and peak is not None and peak[1] > 0:
+        end_date = _parse_daily_date(end) if end else None
+        has_background, _has_avg_line, has_weekly = _trend_context(data, end_date)
+        if has_weekly and end_date is not None:
+            week = _peak_week(_recorded_daily(data, end_date), end_date)
+            if week is not None:
+                title = _t(lang, "title_trend_peak_week", date=week.strftime("%m/%d"))
+        elif start and start == end and has_background:
+            title = _t(lang, "title_trend_context")
+        elif start != end and peak is not None and peak[1] > 0:
             title = _t(
                 lang, "title_trend_peak_day", date=_parse_daily_date(peak[0]).strftime("%m/%d")
             )
@@ -222,16 +242,34 @@ def _report_heading(data: Mapping[str, Any], lang: str, kind: str) -> tuple[str,
         )
     if kind == "sessions":
         return title, "", ""
-    subtitle = _t(lang, "sub_" + kind, total=_fmt_tokens(total))
+    if kind == "trend":
+        daily = data.get("daily_trend", [])
+        end = data.get("date_to", daily[-1]["date"] if daily else "")
+        has_background, has_avg_line, has_weekly = _trend_context(
+            data, _parse_daily_date(end) if end else None
+        )
+        if has_avg_line:
+            subtitle = _t(lang, "sub_trend_context_avg")
+        elif has_background:
+            subtitle = _t(lang, "sub_trend_context")
+        elif not has_weekly:
+            subtitle = _t(lang, "sub_trend_daily")
+        else:
+            subtitle = _t(lang, "sub_trend")
+    else:
+        subtitle = _t(lang, "sub_" + kind, total=_fmt_tokens(total))
     separator = "、" if lang in {"zh-TW", "zh-CN", "ja"} else ", "
+    start = str(data.get("date_from", ""))
+    end = str(data.get("date_to", ""))
+    cube = data.get("cube")
+    if kind == "trend" and has_background and isinstance(cube, Mapping):
+        days, _ = daily_chart_days(cube, start, end)
+        start = days[0]
     source = _t(
         lang,
         "source_note",
-        **{
-            "tools": separator.join(_display_name(a["name"], lang) for a in agents),
-            "from": data.get("date_from", ""),
-            "to": data.get("date_to", ""),
-        },
+        tools=separator.join(_display_name(a["name"], lang) for a in agents),
+        dates=start if start == end else f"{start} – {end}",
     )
     return title, subtitle, source
 
@@ -298,10 +336,6 @@ def _month_label(month: int, lang: str) -> str:
     return _t(lang, f"contribution_month_{month}")
 
 
-def _estimate_books(tokens: int) -> int:
-    return max(1, round(tokens / 80_000)) if tokens > 0 else 0
-
-
 @lru_cache(maxsize=4)
 def _sprite_data_uri(beast: str) -> str:
     asset_path = packaged_resource_path(
@@ -360,48 +394,6 @@ def _trend_summary(weekly: list[dict[str, int | float]], lang: str, date_to: dat
     return f"→ {_t(lang, 'trend_compare_down', week=week, pct=abs(pct))}"
 
 
-_PALETTE = [
-    "#5abfa0",
-    "#8f86c9",
-    "#e0885a",
-    "#78cdb2",
-    "#aaa3d4",
-    "#dca080",
-    "#3f9f82",
-    "#7168ad",
-]
-
-
-# 專案一律用中性色：顏色留給工具，專案若也上彩色會被誤認成某個工具。
-_PROJECT_COLOR = "#8b8577"
-
-
-def _model_share_color(model: object) -> str:
-    name = str(model).lower()
-    if name.startswith("claude"):
-        return "#5abfa0"
-    if name.startswith("gemini"):
-        return "#8f86c9"
-    if name.startswith("gpt"):
-        return "#e0885a"
-    return "#8b8577"
-
-
-_AGENT_COLORS = {
-    "claude-code": "#5abfa0",
-    "codex": "#e0885a",
-    "antigravity": "#8f86c9",
-    "grok": "#c7839f",
-    "muse": "#d7ba62",
-}
-
-
-def _agent_share_color(agent_id: object) -> str:
-    # Keyed on the tool, not its rank — the ordering is by tokens, so a palette
-    # indexed by position would repaint every tool whenever two swap places.
-    return _AGENT_COLORS.get(str(agent_id), "#8b8577")
-
-
 def _trend_delta(current: int, previous: int, lang: str) -> tuple[str, str]:
     if previous == 0:
         if current == 0:
@@ -417,20 +409,80 @@ def _trend_delta(current: int, previous: int, lang: str) -> tuple[str, str]:
     return "down", f"↘ {pct}%"
 
 
+def _complete_weeks(daily: list[DailyTrendPoint], date_to: date) -> list[int]:
+    data_start = min((_parse_daily_date(day["date"]) for day in daily), default=None)
+    first_partial = data_start is not None and data_start.weekday() != 0
+    return [
+        i
+        for i, week in enumerate(_weekly_trend(daily))
+        if not (i == 0 and first_partial) and not _week_is_in_progress(week, date_to)
+    ]
+
+
+def _recorded_daily(data: Mapping[str, Any], date_to: date) -> list[DailyTrendPoint]:
+    """Return the daily trend without the empty stretch before usage was recorded."""
+    daily: list[DailyTrendPoint] = data.get("daily_trend", [])
+    cube = data.get("cube")
+    first = first_token_date(cube) if isinstance(cube, Mapping) else None
+    if first is not None and first <= date_to.isoformat():
+        daily = [point for point in daily if point["date"] >= first]
+    return daily
+
+
+def _peak_week(daily: list[DailyTrendPoint], date_to: date) -> date | None:
+    weekly = _weekly_trend(daily)
+    peak = max(
+        (weekly[i] for i in _complete_weeks(daily, date_to)),
+        key=lambda week: int(week["tokens"]),
+        default=None,
+    )
+    return _week_start(peak) if peak is not None and peak["tokens"] else None
+
+
+def _is_today(data: Mapping[str, Any]) -> bool:
+    date_from = str(data.get("date_from", ""))
+    date_to = str(data.get("date_to", ""))
+    cube = data.get("cube")
+    today_str = cube.get("today") if isinstance(cube, Mapping) else None
+    return bool(date_from and date_from == date_to and today_str and date_from == str(today_str))
+
+
+def _trend_context(data: Mapping[str, Any], date_to: date | None) -> tuple[bool, bool, bool]:
+    """Return whether the trend shows context bars, an average line, and weeks instead of days."""
+    daily = _recorded_daily(data, date_to) if date_to is not None else []
+    has_weekly = date_to is not None and len(_complete_weeks(daily, date_to)) >= 2
+    cube = data.get("cube")
+    if isinstance(cube, Mapping):
+        start = str(data.get("date_from", daily[0]["date"] if daily else ""))
+        end = str(data.get("date_to", daily[-1]["date"] if daily else ""))
+        if start and end:
+            days, selected_from = daily_chart_days(cube, start, end)
+            _days, agents = daily_usage(cube, days)
+            totals = [sum(agent["tokens"][i] for agent in agents) for i in range(len(days))]
+            has_chart = bool(days and max(totals, default=0) > 0)
+            has_background = has_chart and any(day < selected_from for day in days)
+            has_avg_line = has_chart and start == end and usual_day(data) is not None
+            return has_background, has_avg_line, has_weekly and len(days) > WEEKLY_CHART_MIN_DAYS
+    return False, False, has_weekly
+
+
 def _trend_ascii(daily: list[DailyTrendPoint], lang: str, date_to: date) -> str:
     weekly = _weekly_trend(daily)
     step, ceiling = weekly_scale(max((int(week["tokens"]) for week in weekly), default=0))
     data_start = min((_parse_daily_date(day["date"]) for day in daily), default=None)
     first_partial = data_start is not None and data_start.weekday() != 0
-    complete = [
-        i
-        for i, week in enumerate(weekly)
-        if not (i == 0 and first_partial) and not _week_is_in_progress(week, date_to)
-    ]
+    complete = _complete_weeks(daily, date_to)
+    if len(complete) < 2:
+        return ""
     peak = max(complete, key=lambda i: int(weekly[i]["tokens"]), default=-1)
     latest = complete[-1] if complete else -1
     if peak >= 0 and not weekly[peak]["tokens"]:
         peak = latest = -1
+    # On narrow columns the number would cover a taller neighbour.
+    latest_label_fits = len(weekly) <= 16 or all(
+        int(week["tokens"]) <= int(weekly[latest]["tokens"])
+        for week in weekly[max(0, latest - 1) : latest + 2]
+    )
     tick_indices = {math.floor(i * (len(weekly) - 1) / 7 + 0.5) for i in range(8)}
     rows = []
     xlabels = []
@@ -462,7 +514,8 @@ def _trend_ascii(daily: list[DailyTrendPoint], lang: str, date_to: date) -> str:
         )
         partial = idx not in complete
         classes = "weekly-column" + (" partial" if partial else " peak" if idx == peak else "")
-        number = f"<strong>{_fmt_tokens(tokens)}</strong>" if idx in (peak, latest) else ""
+        labelled = idx == peak or (idx == latest and latest_label_fits)
+        number = f"<strong>{_fmt_tokens(tokens)}</strong>" if labelled else ""
         rows.append(
             f'<div class="trend-row {classes}" title="{tooltip}" style="height:{format_percent(tokens / ceiling * 100, 2)}" tabindex="0">'
             f'<span class="week">{_escape(label)}</span><em>{_fmt_tokens(tokens)}</em>{delta_html}{number}</div>'
@@ -474,23 +527,29 @@ def _trend_ascii(daily: list[DailyTrendPoint], lang: str, date_to: date) -> str:
         return _empty_line(_t(lang, "empty_daily"))
 
     intervals = ceiling // step
-    heading = (
-        _t(lang, "title_trend_peak_week", date=_week_start(weekly[peak]).strftime("%m/%d"))
-        if len(complete) >= 2 and peak >= 0
-        else _t(lang, "weekly_chart_title")
-    )
     grid = "".join(
         f'<div class="weekly-grid{(" zero" if i == 0 else "")}" style="bottom:{format_percent(i / intervals * 100, 2)}"><span>{format_axis_tokens(step * i)}</span></div>'
         for i in range(intervals + 1)
     )
     comparable = weekly[1:] if first_partial else weekly
     return (
-        f'<div class="trend"><p class="cache-heading weekly-heading">{_escape(heading)}</p><div class="weekly-chart"><div class="weekly-ygrid" aria-hidden="true">{grid}</div>'
+        f'<div class="trend"><div class="weekly-chart"><div class="weekly-ygrid" aria-hidden="true">{grid}</div>'
         f'<div class="weekly-columns" style="--weeks:{len(weekly)}">{"".join(rows)}</div>'
         f'<div class="weekly-xlabels" style="--weeks:{len(weekly)}" aria-hidden="true">{"".join(xlabels)}</div></div>'
         f'<div class="weekly-note">● {_escape(_t(lang, "trend_incomplete_week"))}</div>'
         f'<div class="trend-summary">{_escape(_trend_summary(comparable, lang, date_to))}</div></div>'
     )
+
+
+def _time_of_day(hour: int) -> str:
+    """Return the text key for the part of the day an hour falls in."""
+    if hour >= 22 or hour < 4:
+        return "persona_late_night"
+    if hour < 8:
+        return "persona_early_morning"
+    if hour < 12:
+        return "persona_morning"
+    return "persona_afternoon" if hour < 18 else "persona_evening"
 
 
 def _render_persona_section(data: Mapping[str, Any], lang: str) -> str:
@@ -509,8 +568,9 @@ def _render_persona_section(data: Mapping[str, Any], lang: str) -> str:
     peaks = sorted(
         (hour for hour, count in enumerate(values) if count), key=lambda hour: (-values[hour], hour)
     )[:2]
-    h2 = _t(lang, "persona_title_second", h2=f"{peaks[1]:02d}:00") if len(peaks) > 1 else ""
-    title = _t(lang, "persona_title", h1=f"{peaks[0]:02d}:00", h2=h2)
+    times = list(dict.fromkeys(_time_of_day(hour) for hour in peaks))
+    h2 = _t(lang, "persona_title_second", h2=_t(lang, times[1])) if len(times) > 1 else ""
+    title = _t(lang, "persona_title", h1=_t(lang, times[0]), h2=h2)
     bars = []
     for hour, count in enumerate(values):
         height = max(6, math.floor(count / max_count * 100 + 0.5)) if count else 0
@@ -522,9 +582,8 @@ def _render_persona_section(data: Mapping[str, Any], lang: str) -> str:
         )
     body = (
         '<div class="persona-card">'
-        f"<h3>{_escape(_t(lang, 'persona_active_hours'))}</h3>"
         f'<div class="persona-hours">{"".join(bars)}</div>'
-        f'<div class="persona-peak">{_escape(_t(lang, "persona_peak", count=max_count, hour=f"{peaks[0]:02d}:00–{peaks[0] + 1:02d}:00"))}</div></div>'
+        f'<div class="persona-peak">{_escape(_t(lang, "persona_peak", count=f"{max_count:,}", hour=f"{peaks[0]:02d}:00–{peaks[0] + 1:02d}:00"))}</div></div>'
     )
     return _section(title, body, "persona-section")
 
@@ -561,12 +620,12 @@ def _tools_body(
         plan_html = f'<span class="sub-plan">{_escape(str(plan))}</span>' if plan else ""
         return plan_html + since_html
 
-    peak = max(
-        (int(agent["tokens"]) for agent in agents if not is_unattributed(agent["id"])),
-        default=0,
-    )
-    highlighted = False
+    def _has_sub_meta(sub: dict[str, str | None] | None) -> bool:
+        return bool(sub and (sub.get("plan") or sub.get("since")))
+
     for agent in agents:
+        if int(agent.get("tokens", 0)) <= 0 and float(agent.get("cost", 0)) <= 0:
+            continue
         unattributed = is_unattributed(agent["id"])
         target_rows = unattributed_rows if unattributed else rows
         name = (
@@ -574,14 +633,7 @@ def _tools_body(
         )
         seen.add(str(agent["name"]))
         models = models_by_agent.get(str(agent["id"]), [])
-        color = (
-            "var(--chart-neutral)"
-            if unattributed
-            else "var(--chart-accent)"
-            if not highlighted and int(agent["tokens"]) == peak
-            else None
-        )
-        highlighted = highlighted or (not unattributed and color is not None)
+        color = REST_COLOR if unattributed else tool_color(agent["id"])
         detail = (
             f'<small><span class="tokens" data-label="{_escape(_t(lang, "tokens"))}">{_fmt_tokens(int(agent["tokens"]))}</span>'
             f'<span class=""> · </span><span class="cost" data-label="{_escape(_t(lang, "cost"))}">{_fmt_cost(float(agent["cost"]) if cost_known_by_agent.get(str(agent["id"]), True) else None)}</span></small>'
@@ -606,7 +658,7 @@ def _tools_body(
             for model in models
         )
     for sub_name, sub in by_name.items():
-        if sub_name in seen or not sub_name:
+        if sub_name in seen or not sub_name or not _has_sub_meta(sub):
             continue
         rows.append(
             '<div class="tool-row"><div class="tool-head hlabel">'
@@ -626,26 +678,73 @@ def _peak_day(daily: list[DailyTrendPoint]) -> tuple[str, int] | None:
     return str(peak["date"]), int(peak["tokens"])
 
 
-def _narrative(data: ReportData, lang: str, is_empty: bool) -> str:
-    if is_empty:
+def _top_project(data: Mapping[str, Any], lang: str) -> tuple[str, float]:
+    """Return where most usage went: the biggest named project, or usage with no project."""
+    unattributed = 0.0
+    named: tuple[str, float] | None = None
+    for item in data.get("by_project", []):
+        if is_unattributed(item["project"]):
+            unattributed += float(item["tokens"])
+        elif named is None:
+            named = str(item["project"]), float(item["tokens"])
+    if named is None or unattributed > named[1]:
+        return _t(lang, "unattributed_projects"), unattributed
+    return named
+
+
+def _narrative(data: ReportData, lang: str, is_empty: bool, project: str | None = None) -> str:
+    cube = data.get("cube")
+    if is_empty and not (isinstance(cube, Mapping) and first_token_date(cube) is not None):
         return _t(lang, "empty_state_hint")
 
     summary = data["summary"]
-    peak = _peak_day(data.get("daily_trend", []))
-    peak_date = peak[0] if peak else data.get("date_to", "---- -- --")
-    peak_tokens = peak[1] if peak else 0
-    top_model = (
-        data.get("by_model", [{}])[0].get("model", _t(lang, "unknown"))
-        if data.get("by_model")
-        else _t(lang, "unknown")
+    total_tokens = int(summary["total_tokens"])
+    if total_tokens <= 0:
+        return _t(lang, "narrative_none")
+
+    top_project, project_tokens = _top_project(data, lang)
+    project = project or top_project
+    date_from = str(data.get("date_from", ""))
+    date_to = str(data.get("date_to", ""))
+    total_days = max(1, int(summary.get("total_days") or 1))
+    is_single_day = (date_from == date_to) if (date_from and date_to) else (total_days == 1)
+    if not is_single_day:
+        share = project_tokens / total_tokens * 100
+        return _t(
+            lang,
+            "narrative",
+            project=project,
+            pct=format_percent(share, 0).removesuffix("%"),
+        )
+
+    day_label = (
+        _t(lang, "day_today")
+        if _is_today(data)
+        else _t(lang, "day_date", date=_parse_daily_date(date_from).strftime("%m/%d"))
     )
+    usual = usual_day(data)
+    if usual is None:
+        return _t(lang, "narrative_day_plain", day=day_label, project=project)
+
+    ratio = total_tokens / usual.tokens
+    if ratio >= 1.15:
+        ratio_str = format_percent(ratio, 1).removesuffix("%")
+        return _t(
+            lang,
+            "narrative_day_over",
+            day=day_label,
+            ratio=ratio_str,
+            project=project,
+        )
+    if ratio >= 0.85:
+        return _t(lang, "narrative_day_near", day=day_label, project=project)
+    pct_str = format_percent(ratio * 100, 0).removesuffix("%")
     return _t(
         lang,
-        "narrative",
-        tokens=_fmt_tokens(int(summary["total_tokens"])),
-        peak_date=str(peak_date),
-        peak_tokens=_fmt_tokens(int(peak_tokens)),
-        top_model=_display_name(top_model, lang),
+        "narrative_day_under",
+        day=day_label,
+        pct=pct_str,
+        project=project,
     )
 
 
@@ -665,50 +764,80 @@ def _cost_value(cost_usd: float, lang: str) -> tuple[str, str]:
     return main, ""
 
 
-def _render_cards_section(cards: list[tuple[str, str, str]], *, interactive: bool = False) -> str:
-    keys = ("tokens", "cost", "active", "peak")
+# key, label, value, small print, exact figure shown on hover
+_Card = tuple[str, str, str, str, str]
+
+
+def _render_cards_section(cards: list[_Card], *, interactive: bool = False) -> str:
     rendered = []
-    for index, (label, value, sub) in enumerate(cards):
-        card_key = f' data-card="{keys[index]}"' if interactive else ""
+    for key, label, value, sub, exact in cards:
+        card_key = f' data-card="{key}"' if interactive else ""
+        exact_attr = f' title="{html.escape(exact)}"' if exact else ""
         sub_html = f"<i>{html.escape(sub)}</i>" if sub else ""
         rendered.append(
             f'<div class="card"{card_key}><span>{html.escape(label)}</span>'
-            f"<b>{html.escape(value)}</b>{sub_html}</div>"
+            f"<b{exact_attr}>{html.escape(value)}</b>{sub_html}</div>"
         )
     return f'<section class="cards">{"".join(rendered)}</section>'
 
 
-def _delta_sub(current: float, prev: float, vs_prev_label: str) -> str:
+def _delta_sub(current: float, prev: float, lang: str, *, usual_week: bool = False) -> str:
     if prev <= 0:
         return ""
     pct = _round_half_away((current - prev) / prev * 100)
-    arrow = "↑" if pct >= 0 else "↓"
-    return f"{arrow}{abs(pct)}% {vs_prev_label}"
+    if pct == 0:
+        return _t(lang, "kpi_same_as_usual_week" if usual_week else "kpi_same_as_prev")
+    arrow = "↑" if pct > 0 else "↓"
+    label = _t(lang, "kpi_vs_usual_week" if usual_week else "kpi_vs_prev_period")
+    return f"{arrow}{abs(pct)}% {label}"
 
 
-def _summary_cards(data: ReportData, lang: str) -> list[tuple[str, str, str]]:
+def _idle_days_text(idle_days: int, lang: str) -> str:
+    return _t(lang, "kpi_idle_days", days=idle_days) if idle_days > 0 else _t(lang, "kpi_every_day")
+
+
+def _summary_cards(data: ReportData, lang: str) -> list[_Card]:
     summary = data["summary"]
     comparison = data["comparison"]
     total_tokens = int(summary["total_tokens"])
     cost_usd = float(summary["cost_usd"])
     total_days = int(summary["total_days"])
-    cost_main, cost_sub = _cost_value(cost_usd, lang)
-    # 大字只放約略值；精確值和漲跌幅是小字，一段一行（CSS 用 pre-line 換行），
-    # 跟花費卡同一個排法。
-    tokens_sub = f"{total_tokens:,}"
+    date_from = str(data.get("date_from", ""))
+    date_to = str(data.get("date_to", ""))
+    is_single_day = (date_from == date_to) if (date_from and date_to) else (total_days <= 1)
+    usual = usual_day(data) if is_single_day else None
+    cost_main, _ = _cost_value(cost_usd, lang)
 
-    if comparison.get("has_prev"):
-        vs_prev_label = _t(lang, "kpi_vs_prev_period")
+    tokens_lines: list[str] = []
+    cost_lines: list[str] = []
+    if not is_single_day and comparison.get("has_prev"):
+        usual_week = bool(comparison.get("usual_week"))
         tokens_delta = _delta_sub(
-            total_tokens, float(comparison.get("prev_tokens", 0)), vs_prev_label
+            total_tokens, float(comparison.get("prev_tokens", 0)), lang, usual_week=usual_week
         )
         if tokens_delta:
-            tokens_sub = f"{tokens_sub}\n{tokens_delta}"
-        cost_delta = _delta_sub(cost_usd, float(comparison.get("prev_cost", 0)), vs_prev_label)
+            tokens_lines.append(tokens_delta)
+        cost_delta = _delta_sub(
+            cost_usd, float(comparison.get("prev_cost", 0)), lang, usual_week=usual_week
+        )
         if cost_delta:
-            cost_sub = f"{cost_sub}\n{cost_delta}" if cost_sub else cost_delta
-
+            cost_lines.append(cost_delta)
+    elif usual is not None:
+        tokens_lines.append(
+            _t(lang, "kpi_usual", value=_fmt_tokens(_round_half_away(usual.tokens)))
+        )
+        cost_lines.append(
+            _t(lang, "kpi_usual", value=_fmt_cost(_round_half_away(usual.cost * 10_000) / 10_000))
+        )
     cube = data.get("cube")
+    if not is_single_day and total_tokens > 0:
+        days = (
+            recorded_days(cube, date_from, date_to)
+            if isinstance(cube, Mapping) and date_from and date_to
+            else None
+        )
+        average = _round_half_away(total_tokens / (days or total_days))
+        tokens_lines.append(_t(lang, "kpi_average", value=_fmt_tokens(average)))
     unpriced_tokens = (
         pricing_usage(cube)[1]
         if isinstance(cube, Mapping)
@@ -718,54 +847,37 @@ def _summary_cards(data: ReportData, lang: str) -> list[tuple[str, str, str]]:
             if not model.get("cost_known", True) and int(model["tokens"]) > 0
         )
     )
-    if unpriced_tokens:
-        cost_unpriced = _t(lang, "kpi_cost_unpriced", tokens=_fmt_tokens(unpriced_tokens))
-        cost_sub = f"{cost_sub}\n{cost_unpriced}" if cost_sub else cost_unpriced
+    unpriced_pct = format_percent(unpriced_tokens / total_tokens * 100, 0) if total_tokens else "0%"
+    if unpriced_pct != "0%":
+        cost_lines.append(_t(lang, "kpi_cost_unpriced", pct=unpriced_pct.removesuffix("%")))
 
-    cards: list[tuple[str, str, str]] = [
-        (_t(lang, "kpi_tokens"), f"≈ {_fmt_tokens(total_tokens)}", tokens_sub),
-        (_t(lang, "kpi_cost"), cost_main, cost_sub),
+    cards: list[_Card] = [
+        (
+            "tokens",
+            _t(lang, "kpi_tokens"),
+            f"≈ {_fmt_tokens(total_tokens)}",
+            "\n".join(tokens_lines),
+            f"{total_tokens:,}",
+        ),
+        (
+            "cost",
+            _t(lang, "kpi_cost"),
+            cost_main,
+            "\n".join(cost_lines),
+            "",
+        ),
     ]
 
-    if isinstance(data.get("cube"), Mapping):
-        # 卡片維持原本四張：tokens、花費、活躍日、峰值。不要因為 cube 算得出
-        # 工作階段數與訊息數就多塞卡片，那是改版前沒有的東西。
+    if not is_single_day:
         cards.append(
             (
+                "active",
                 _t(lang, "kpi_active"),
                 _t(lang, "kpi_active_value", active=int(summary["active_days"]), total=total_days),
-                _t(lang, "kpi_active_hint"),
+                _idle_days_text(total_days - int(summary["active_days"]), lang),
+                "",
             )
         )
-        peak = _peak_day(data.get("daily_trend", []))
-        peak_date, peak_tokens = peak if peak is not None else (str(data["date_from"]), 0)
-        cards.append(
-            (
-                _t(lang, "kpi_peak_day"),
-                peak_date,
-                f"{_fmt_tokens(peak_tokens)} {_t(lang, 'tokens')}",
-            )
-        )
-        return cards
-
-    if total_days > 1:
-        cards.append(
-            (
-                _t(lang, "kpi_active"),
-                _t(lang, "kpi_active_value", active=int(summary["active_days"]), total=total_days),
-                _t(lang, "kpi_active_hint"),
-            )
-        )
-        peak = _peak_day(data.get("daily_trend", []))
-        if peak is not None:
-            peak_date, peak_tokens = peak
-            cards.append(
-                (
-                    _t(lang, "kpi_peak_day"),
-                    peak_date,
-                    f"{_fmt_tokens(peak_tokens)} {_t(lang, 'tokens')}",
-                )
-            )
 
     return cards
 
@@ -785,7 +897,6 @@ def _date_filter(data: Mapping[str, Any], lang: str) -> str:
             ("today", "range_today"),
             ("last7", "range_last7"),
             ("last30", "range_last30"),
-            ("month", "range_month"),
             ("all", "range_all"),
         )
     )
@@ -813,9 +924,17 @@ def _date_filter(data: Mapping[str, Any], lang: str) -> str:
     )
 
 
+def _render_narrative(data: ReportData, lang: str, is_empty: bool) -> str:
+    # Shared copies hide every data-mask node, so the project name needs its own.
+    text = _nowrap_html(_narrative(data, lang, is_empty, project="\0"))
+    name = f'<span data-mask="project">{html.escape(_top_project(data, lang)[0])}</span>'
+    return f'<p class="narrative">{text.replace(chr(0), name)}</p>'
+
+
 def _render_header(
     data: ReportData, lang: str, title: str, generated_at: str, is_empty: bool
 ) -> str:
+    lead = render_quota_lead(data, lang)
     period_attr = " data-report-period" if isinstance(data.get("cube"), Mapping) else ""
     period = f'<span class="nowrap"{period_attr}>{html.escape(str(data["period_label"]))}</span>'
     date_filter_html = ""
@@ -823,7 +942,7 @@ def _render_header(
     <div>
       <div class="eyebrow"><span>$ usage report</span> --period {period}<span class="cursor">_</span></div>{date_filter_html}
       <h1>{html.escape(title)}</h1>
-      <p class="narrative">{_nowrap_html(_narrative(data, lang, is_empty))}</p>
+      {lead}
     </div>
     <div class="header-actions">
       <div class="meta">{html.escape(_t(lang, "generated"))} {html.escape(generated_at)}<br>usage {_escape(_t(lang, "version"))} {_escape(_version())}</div>
@@ -835,31 +954,16 @@ def _render_header(
   </header>"""
 
 
-def _render_share_dialog(lang: str) -> str:
-    return f"""<dialog class="share-dialog" data-share-dialog>
-    <div class="share-modal">
-      <button class="share-close" type="button" data-share-close aria-label="{html.escape(_t(lang, "share_close"))}">×</button>
-      <h2>{html.escape(_t(lang, "share_modal_title"))}</h2>
-      <section class="share-section">
-        <h3>{html.escape(_t(lang, "share_file_title"))}</h3>
-        <label class="share-file-mask"><input type="checkbox" data-share-file-mask checked> {html.escape(_t(lang, "share_file_mask_toggle"))}</label>
-        <div class="share-file-actions">
-          <button class="share-action" type="button" data-share-file="download"><span class="share-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m0 0 4-4m-4 4-4-4M5 19h14"/></svg></span>{html.escape(_t(lang, "share_download_html"))}</button>
-          <button class="share-action" type="button" data-share-file="csv"><span class="share-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20V10h4v10M10 20V4h4v16M16 20v-7h4v7M3 20h18"/></svg></span>{html.escape(_t(lang, "share_download_csv"))}</button>
-          <button class="share-action" type="button" data-share-file="png"><span class="share-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8.5" cy="9" r="1.5"/><path d="m4 17 5-5 4 4 2-2 5 5"/></svg></span>{html.escape(_t(lang, "share_download_png"))}</button>
-        </div>
-        <p class="share-file-hint">{html.escape(_t(lang, "share_file_hint"))}</p>
-      </section>
-      <div class="share-toast" data-share-toast role="status" aria-live="polite"></div>
-    </div>
-  </dialog>"""
-
-
 def _render_project_section(data: Mapping[str, Any], lang: str) -> str:
     projects = project_chart_rows(data)
     unattributed = [p for p in projects if p.get("is_unattributed")]
     projects = [p for p in projects if not p.get("is_unattributed")]
     total = int(data.get("summary", {}).get("total_tokens", 0))
+    projects = [
+        project
+        for index, project in enumerate(projects[:10])
+        if index < 3 or int(project["tokens"]) * 100 >= total
+    ]
     remainder = total - sum(int(project["tokens"]) for project in projects + unattributed)
     if remainder > 0:
         cost = max(
@@ -880,6 +984,7 @@ def _render_project_section(data: Mapping[str, Any], lang: str) -> str:
     cube = data.get("cube")
     cube_projects = cube.get("projects", []) if isinstance(cube, Mapping) else []
     project_indices = {str(project): index for index, project in enumerate(cube_projects)}
+    slots = project_slots(data)
     project_rows = [
         _rank_line(
             _t(lang, "unattributed_projects")
@@ -890,11 +995,9 @@ def _render_project_section(data: Mapping[str, Any], lang: str) -> str:
             None if not project.get("cost_known", True) else float(project["cost"]),
             lang,
             (
-                "var(--chart-neutral)"
+                REST_COLOR
                 if project.get("is_other") or project.get("is_unattributed")
-                else "var(--chart-accent)"
-                if index == 0
-                else None
+                else project_color(project["project"], slots)
             ),
             show_share=True,
             data_attributes=(
@@ -908,8 +1011,22 @@ def _render_project_section(data: Mapping[str, Any], lang: str) -> str:
                 )
             ),
         )
-        for index, project in enumerate(projects)
+        for project in projects
     ]
+    ranked = sum(not (p.get("is_other") or p.get("is_unattributed")) for p in projects)
+    if ranked > SHOWN_PROJECTS + 1:
+        folded = project_rows[SHOWN_PROJECTS:ranked]
+        tokens = sum(int(project["tokens"]) for project in projects[SHOWN_PROJECTS:ranked])
+        more = _t(
+            lang,
+            "projects_more",
+            count=len(folded),
+            pct=format_percent(tokens / total * 100 if total else 0).removesuffix("%"),
+        )
+        project_rows[SHOWN_PROJECTS:ranked] = [
+            f'<details class="show-more"><summary>{_escape(more)}</summary>'
+            f"{''.join(folded)}</details>"
+        ]
     project_rows_html = "".join(project_rows)
     project_body = (
         f'<div class="rank-list hchart">{project_rows_html}</div>{render_axis()}'
@@ -938,7 +1055,7 @@ def _cache_hit_rate(row: Mapping[str, Any]) -> float | None:
 
 
 def _render_composition_section(data: Mapping[str, Any], lang: str) -> str:
-    summary = data["summary"]
+    summary = data.get("summary", {})
     parts = [
         ("input", int(summary.get("input_tokens", 0))),
         ("output", int(summary.get("output_tokens", 0))),
@@ -995,103 +1112,26 @@ def _render_composition_section(data: Mapping[str, Any], lang: str) -> str:
     )
 
 
-def _render_insight_note(
-    component: dict[str, Any], lang: str, mask_labels: Mapping[str, str]
-) -> str:
-    return (
-        '<div class="insight-note">'
-        f"{_t(lang, component['key'], **_insight_kwargs(component, mask_labels))}"
-        "</div>"
-    )
-
-
-def _render_insight_action(
-    component: dict[str, Any], lang: str, mask_labels: Mapping[str, str]
-) -> str:
-    return (
-        '<div class="insight-action">'
-        f"{_t(lang, component['key'], **_insight_kwargs(component, mask_labels))}"
-        "</div>"
-    )
-
-
-def _insight_kwargs(component: dict[str, Any], mask_labels: Mapping[str, str]) -> dict[str, object]:
-    kwargs: dict[str, object] = {}
-    for key, value in component.items():
-        if key in {"key", "type", "direction", "delta_pct"}:
-            continue
-        if key == "tokens" or key == "mean_tokens":
-            kwargs[key] = _fmt_tokens(int(value))
-        elif key == "cost_usd":
-            kwargs[key] = _fmt_cost(float(value))
-        elif key == "project":
-            kwargs[key] = (
-                f'<span class="insight-project" '
-                f'data-mask-as="{_escape(mask_labels.get(str(value), "Project"))}">'
-                f"{_escape(value)}</span>"
-            )
-        elif key in {"model", "higher_model", "lower_model", "date"}:
-            kwargs[key] = _escape(value)
-        else:
-            kwargs[key] = value
-    return kwargs
-
-
-def _render_insight_surface(data: Mapping[str, Any], lang: str) -> str:
-    from analyzer.insights import build_insights
-
-    components = build_insights(dict(data))
-    mask_labels = {
-        str(project["project"]): f"Project {index}"
-        for index, project in enumerate(data.get("by_project", []), start=1)
-    }
-    quiet = f'<div class="insight-note">{_t(lang, "insights_quiet")}</div>'
-    if not components:
-        return _section(
-            _t(lang, "insights_section"),
-            quiet,
-            "insights-section",
-            fixed_label=_fixed_range_label(data, lang),
-        )
-
-    renderers = {
-        "change_headline": _render_insight_note,
-        "spike": _render_insight_note,
-        "shift": _render_insight_note,
-        "pace_note": _render_insight_note,
-        "action": _render_insight_action,
-    }
-    body = "".join(
-        renderer(component, lang, mask_labels)
-        for component in components
-        if (renderer := renderers.get(str(component.get("type")))) is not None
-    )
-    if not body:
-        body = quiet
-    return _section(
-        _t(lang, "insights_section"),
-        body,
-        "insights-section",
-        fixed_label=_fixed_range_label(data, lang),
-    )
-
-
 def _render_trend_section(data: Mapping[str, Any], lang: str, date_to: date) -> str:
-    daily = data.get("daily_trend", [])
-    chart = ""
     cube = data.get("cube")
-    if isinstance(cube, Mapping):
+    if _trend_context(data, date_to)[2] or not isinstance(cube, Mapping):
+        chart = _trend_ascii(_recorded_daily(data, date_to), lang, date_to)
+    else:
+        usual = usual_day(data)
         chart = render_daily_chart(
             cube,
             lambda key: _t(lang, key),
             _fmt_tokens,
             _fmt_cost,
+            date_from=str(data.get("date_from", "")) or None,
+            date_to=str(data.get("date_to", "")) or None,
+            usual_tokens=usual.tokens if usual is not None else None,
         )
     return _data_section(
         data,
         lang,
         "trend",
-        f"{chart}{_trend_ascii(daily, lang, date_to)}",
+        chart,
         "trend-section",
         title_action=(
             render_daily_chart_toggle(lambda key: _t(lang, key))
@@ -1141,14 +1181,15 @@ def _render_missing_usage(data: Mapping[str, Any], lang: str) -> str:
 
 
 def _render_appendix(data: Mapping[str, Any], lang: str) -> str:
+    composition = _render_composition_section(data, lang).strip()
     pricing = _render_pricing_section(data, lang)
     missing = _render_missing_usage(data, lang)
-    if not pricing and not missing:
+    if not composition and not pricing and not missing:
         return ""
     return (
         '<details class="report-appendix">'
         f'<summary><span>[usage]&gt;</span> {_escape(_t(lang, "appendix_title"))}<span class="appendix-desc">{_escape(_t(lang, "appendix_desc"))}</span><i class="appendix-caret" aria-hidden="true">▸</i></summary>'
-        f"{pricing}{missing}"
+        f"{composition}{pricing}{missing}"
         "</details>"
     )
 
@@ -1196,13 +1237,30 @@ def _render_contribution_section(data: Mapping[str, Any], lang: str) -> str:
         )
 
     days_unit = _escape(_t(lang, "contribution_days_unit"))
-    current_streak = f"{_escape(_fmt_int(int(contribution.get('current_streak', 0))))} {days_unit}"
-    longest_streak = f"{_escape(_fmt_int(int(contribution.get('longest_streak', 0))))} {days_unit}"
-    stats = [
-        (_t(lang, "contribution_current_streak"), current_streak),
-        (_t(lang, "contribution_longest_streak"), longest_streak),
-        (_t(lang, "contribution_busiest_day"), busiest_value),
-    ]
+    current_days = int(contribution.get("current_streak", 0))
+    longest_days = int(contribution.get("longest_streak", 0))
+    stats: list[tuple[str, str]] = []
+    if current_days < 7:
+        stats.append(
+            (
+                _t(lang, "contribution_current_streak"),
+                f"{_escape(_fmt_int(current_days))} {days_unit}",
+            )
+        )
+    if longest_days > current_days:
+        stats.append(
+            (
+                _t(lang, "contribution_longest_streak"),
+                f"{_escape(_fmt_int(longest_days))} {days_unit}",
+            )
+        )
+    stats.append(
+        (
+            _t(lang, "wrapped_active_days"),
+            _escape(_fmt_int(int(contribution.get("active_days", 0)))),
+        )
+    )
+    stats.append((_t(lang, "contribution_busiest_day"), busiest_value))
     stats_html = "".join(
         f'<div class="contribution-stat"><span>{_escape(label)}</span><b>{value}</b></div>'
         for label, value in stats
@@ -1237,7 +1295,12 @@ def _render_contribution_section(data: Mapping[str, Any], lang: str) -> str:
         f'<div class="contribution-stats">{stats_html}</div>'
         "</div>"
     )
-    return _section(
+    note = (
+        f'<p class="fixed-group-note">{_escape(_t(lang, "fixed_group_note"))}</p>'
+        if isinstance(data.get("cube"), Mapping)
+        else ""
+    )
+    return note + _section(
         (
             _t(lang, "title_streak", days=int(contribution["current_streak"]))
             if int(contribution.get("current_streak", 0)) >= 7
@@ -1245,31 +1308,6 @@ def _render_contribution_section(data: Mapping[str, Any], lang: str) -> str:
         ),
         body,
         "contribution-section",
-        before_prompt=(
-            f'<p class="fixed-group-note">{_escape(_t(lang, "fixed_group_note"))}</p>'
-            if isinstance(data.get("cube"), Mapping)
-            else ""
-        ),
-    )
-
-
-def _render_recent_titles_section(data: Mapping[str, Any], lang: str) -> str:
-    persona = data.get("persona")
-    if not isinstance(persona, Mapping):
-        return ""
-    raw_titles = persona.get("recent_titles", [])
-    if not isinstance(raw_titles, list):
-        return ""
-    titles = [title for title in raw_titles if isinstance(title, str) and title.strip()]
-    if not titles:
-        return ""
-    rows = "".join(
-        f'<div class="recent-title" data-mask>→ {_escape(title)}</div>' for title in titles
-    )
-    return _section(
-        _t(lang, "recent_titles_heading"),
-        f'<div class="recent-titles">{rows}</div>',
-        "recent-titles-section",
     )
 
 
@@ -1282,8 +1320,6 @@ def _render_wrapped_section(data: Mapping[str, Any], lang: str) -> str:
     if beast not in {"phoenix", "dragon"}:
         return ""
 
-    grid = data.get("contribution", {}).get("weeks", [])
-    weeks = len(grid) if grid else wrapped.get("weeks", 53)
     beast_name = _t(lang, f"wrapped_beast_{beast}_title")
     claude = int(wrapped.get("claude_tokens", 0))
     codex = int(wrapped.get("codex_tokens", 0))
@@ -1295,31 +1331,38 @@ def _render_wrapped_section(data: Mapping[str, Any], lang: str) -> str:
         if wrapped.get("cost_recorded_from")
         else _t(lang, "wrapped_cost_no_records")
     )
-    books = _estimate_books(int(wrapped.get("total_tokens", 0)))
     top_project = _display_name(wrapped.get("top_project"), lang)
     top_model = _display_name(wrapped.get("top_model"), lang)
+    metrics = (
+        (
+            _t(lang, "wrapped_total_cost"),
+            _escape(_fmt_cost(float(wrapped.get("total_cost", 0.0)))),
+            "",
+            cost_note,
+        ),
+        (_t(lang, "wrapped_top_model"), _escape(top_model), "", ""),
+        (_t(lang, "wrapped_top_project"), _escape(top_project), ' data-mask="project"', ""),
+    )
     body = (
         '<div class="wrapped-card">'
-        '<div class="wrapped-copy">'
-        f'<div class="wrapped-kicker">{_escape(_t(lang, "wrapped_year_badge", year=wrapped.get("year_label", "")))}</div>'
-        f"<h3>{_escape(beast_name)}</h3>"
-        f'<p class="wrapped-beast-line">{_escape(beast_caption)}</p>'
-        f'<div class="wrapped-total">{_escape(_fmt_int(int(wrapped.get("total_tokens", 0))))}</div>'
-        f'<p class="wrapped-total-label">{_escape(_t(lang, "wrapped_total_tokens", weeks=weeks))}</p>'
-        f'<p class="wrapped-analogy">{_escape(_t(lang, "wrapped_books_equivalent", books=_fmt_int(books)))}</p>'
-        f'<p class="composition-hint">{_escape(_t(lang, "wrapped_books_hint"))}</p>'
-        "</div>"
         '<div class="wrapped-art">'
         f'<img src="{_escape(_sprite_data_uri(str(beast)))}" alt="{_escape(beast_name)}">'
         "</div>"
+        '<div class="wrapped-copy">'
+        f"<h3>{_escape(beast_name)}</h3>"
+        f'<p class="wrapped-beast-line">{_escape(beast_caption)}</p>'
+        f'<div class="wrapped-total">{_escape(_fmt_int(int(wrapped.get("total_tokens", 0))))}</div>'
+        f'<p class="wrapped-total-label">{_escape(_t(lang, "wrapped_total_tokens"))}</p>'
+        f'<p class="wrapped-hint">{_escape(_t(lang, "wrapped_books_hint"))}</p>'
+        "</div>"
         '<div class="wrapped-metrics">'
-        f'<div class="wrapped-metric"><span>{_escape(_t(lang, "wrapped_total_cost", weeks=weeks))}</span><b>{_escape(_fmt_cost(float(wrapped.get("total_cost", 0.0))))}</b><small>{_escape(cost_note)}</small></div>'
-        f'<div class="wrapped-metric"><span>{_escape(_t(lang, "wrapped_active_days"))}</span><b>{_escape(_fmt_int(int(wrapped.get("active_days", 0))))}</b></div>'
-        f'<div class="wrapped-metric"><span>{_escape(_t(lang, "wrapped_longest_streak"))}</span><b>{_escape(_fmt_int(int(wrapped.get("longest_streak", 0))))} {_escape(_t(lang, "contribution_days_unit"))}</b></div>'
-        f'<div class="wrapped-metric"><span>{_escape(_t(lang, "wrapped_top_model"))}</span><b>{_escape(top_model)}</b></div>'
-        f'<div class="wrapped-metric"><span>{_escape(_t(lang, "wrapped_top_project"))}</span><b data-mask>{_escape(top_project)}</b></div>'
-        "</div>"
-        "</div>"
+        + "".join(
+            f'<div class="wrapped-metric"><span>{_escape(label)}</span><b{mask}>{value}</b>'
+            + (f"<small>{_escape(note)}</small>" if note else "")
+            + "</div>"
+            for label, value, mask, note in metrics
+        )
+        + "</div></div>"
     )
     return _section(
         _t(lang, "wrapped_section"),
@@ -1332,44 +1375,66 @@ def _render_wrapped_section(data: Mapping[str, Any], lang: str) -> str:
 def _render_session_section(data: Mapping[str, Any], lang: str) -> str:
     sessions = list(data.get("top_sessions", []))
     max_tokens = max((int(session["tokens"]) for session in sessions), default=0)
+    slots = project_slots(data)
     session_rows = []
     for idx, session in enumerate(sessions, 1):
         tokens = int(session["tokens"])
         share = tokens / max_tokens * 100 if max_tokens else 0.0
-        session_rows.append(f"""
-        <tr>
-          <td>#{idx}</td>
-          <td>{_escape(session["start_time"])}</td>
-          <td class="name">{_escape(_display_name(session["project"], lang))}</td>
-          <td>{_escape(_display_name(session["model"], lang))}</td>
-          <td>{_fmt_duration(float(session["duration_min"]))}</td>
-          <td class="tokens-cell">{_fmt_tokens(tokens)}\
-{render_share_bar(share, _model_share_color(session["model"]))}</td><td>{_escape(format_pct(session.get("weekly_quota_pct"), lang))}</td>
-          <td>{_fmt_cost(float(session["cost"]))}</td>
-        </tr>""")
-    session_body = (
-        f"""
-        <div class="table-wrap">
-          <table>
-            <thead><tr><th>{_escape(_t(lang, "rank"))}</th><th>{_escape(_t(lang, "start_time"))}</th><th>{_escape(_t(lang, "project"))}</th><th>{_escape(_t(lang, "model"))}</th><th>{_escape(_t(lang, "duration"))}</th><th>{_escape(_t(lang, "tokens"))}</th><th>{_escape(_t(lang, "quota_share"))}</th><th>{_escape(_t(lang, "cost"))}</th></tr></thead>
-            <tbody>{"".join(session_rows)}</tbody>
-          </table>
-        </div>
-        """
+        title = str(session.get("title") or "").strip()
+        project_name = _display_name(session.get("project"), lang)
+        model_name = _display_name(session.get("model"), lang)
+        meta_tail = (
+            f"{_escape(model_name)} · {_escape(session['start_time'])} · "
+            f"{_fmt_duration(float(session['duration_min']))}"
+        )
+        if title:
+            title_html = (
+                f'<strong class="session-title" data-mask '
+                f'title="{html.escape(title, quote=True)}">{_escape(title)}</strong>'
+            )
+            meta_html = (
+                f'<span class="session-meta">'
+                f'<span class="name">{_escape(project_name)}</span> · {meta_tail}</span>'
+            )
+        else:
+            title_html = (
+                f'<strong class="session-title">'
+                f'<span class="name">{_escape(project_name)}</span></strong>'
+            )
+            meta_html = f'<span class="session-meta">{meta_tail}</span>'
+        tag_html = (
+            f'<small class="session-tag">{_escape(_t(lang, "session_dispatched"))}</small>'
+            if session.get("dispatched")
+            else ""
+        )
+        session_rows.append(
+            "<tr>"
+            f"<td>#{idx}</td>"
+            f'<td class="session-main">{title_html}{tag_html}{meta_html}</td>'
+            f'<td class="tokens-cell">{_fmt_tokens(tokens)}'
+            f"{render_share_bar(share, project_color(session.get('project'), slots))}</td>"
+            f"<td>{_fmt_cost(float(session['cost']))}</td>"
+            "</tr>"
+        )
+    table_html = (
+        f'<div class="table-wrap"><table>'
+        f"<thead><tr><th>{_escape(_t(lang, 'rank'))}</th>"
+        f"<th>{_escape(_t(lang, 'conversation'))}</th>"
+        f"<th>{_escape(_t(lang, 'tokens'))}</th>"
+        f"<th>{_escape(_t(lang, 'cost'))}</th></tr></thead>"
+        f"<tbody>{''.join(session_rows)}</tbody></table></div>"
         if session_rows
         else _empty_line(_t(lang, "empty_sessions"))
     )
-    return _data_section(
-        data,
-        lang,
-        "sessions",
-        session_body,
-        "session-section",
+    section = _data_section(data, lang, "sessions", table_html, "session-section")
+    return (
+        f'<details class="session-fold"><summary>{_escape(_t(lang, "session_section"))}</summary>'
+        f"{section}</details>"
     )
 
 
 def _share_config_json(lang: str, *, interactive: bool = False) -> str:
-    share_config = {
+    share_config: dict[str, Any] = {
         "collapse": _t(lang, "collapse"),
         "copied": _t(lang, "share_copied"),
         "expand": _t(lang, "expand"),
@@ -1378,6 +1443,8 @@ def _share_config_json(lang: str, *, interactive: bool = False) -> str:
         "projectOthers": _t(lang, "project_others"),
         "unattributedProjects": _t(lang, "unattributed_projects"),
         "unattributedTools": _t(lang, "unattributed_tools"),
+        "maskProject": _t(lang, "mask_project", n="{n}"),
+        "sharePicture": picture_config(lang),
     }
     if interactive:
         heading_keys = (
@@ -1388,14 +1455,17 @@ def _share_config_json(lang: str, *, interactive: bool = False) -> str:
             "sub_projects",
             "title_trend_peak_day",
             "title_trend_peak_week",
+            "title_trend_context",
             "sub_trend",
+            "sub_trend_context",
+            "sub_trend_context_avg",
+            "sub_trend_daily",
             "title_composition_top",
             "title_composition_reread",
             "sub_composition",
             "title_sessions_top",
             "source_note",
             "source_pricing",
-            "weekly_chart_title",
             "tools_section",
             "project_section",
             "trend_section",
@@ -1416,34 +1486,70 @@ def _share_config_json(lang: str, *, interactive: bool = False) -> str:
                         "kind",
                         "tokens",
                         "tools",
-                        "from",
-                        "to",
+                        "dates",
                     )
                 },
             )
+        share_config["quota"] = quota_config(lang)
         share_config["sourceSeparator"] = "、" if lang in {"zh-TW", "zh-CN", "ja"} else ", "
         share_config.update(
             {
                 "chartOther": _t(lang, "chart_other"),
                 "cost": _t(lang, "cost"),
-                "costUnpriced": _t(lang, "kpi_cost_unpriced", tokens="{tokens}"),
+                "costUnpriced": _t(lang, "kpi_cost_unpriced", pct="{pct}"),
                 "missingUsageTitle": _t(lang, "missing_usage_title"),
                 "missingUsageBody": _t(
                     lang, "missing_usage_body", days="{days}", ranges="{ranges}"
                 ),
                 "emptyProjects": _t(lang, "empty_projects"),
-                "kpiActiveHint": _t(lang, "kpi_active_hint"),
+                "kpiEveryDay": _t(lang, "kpi_every_day"),
+                "kpiIdleDays": _t(lang, "kpi_idle_days", days="{days}"),
+                "kpiAverage": _t(lang, "kpi_average", value="{value}"),
                 "kpiActiveValue": _t(lang, "kpi_active_value", active="{active}", total="{total}"),
+                "kpiUsual": _t(lang, "kpi_usual", value="{value}"),
+                "kpiSameAsPrev": _t(lang, "kpi_same_as_prev"),
+                "kpiTokens": _t(lang, "kpi_tokens"),
+                "kpiCost": _t(lang, "kpi_cost"),
+                "kpiActive": _t(lang, "kpi_active"),
                 "narrative": _t(
                     lang,
                     "narrative",
-                    tokens="{tokens}",
-                    projects="{projects}",
-                    peak_date="{peak_date}",
-                    peak_tokens="{peak_tokens}",
-                    top_model="{top_model}",
+                    project="{project}",
+                    pct="{pct}",
                 ),
+                "narrativeNone": _t(lang, "narrative_none"),
+                "narrativeDayOver": _t(
+                    lang,
+                    "narrative_day_over",
+                    day="{day}",
+                    ratio="{ratio}",
+                    project="{project}",
+                ),
+                "narrativeDayNear": _t(
+                    lang,
+                    "narrative_day_near",
+                    day="{day}",
+                    project="{project}",
+                ),
+                "narrativeDayUnder": _t(
+                    lang,
+                    "narrative_day_under",
+                    day="{day}",
+                    pct="{pct}",
+                    project="{project}",
+                ),
+                "narrativeDayPlain": _t(
+                    lang,
+                    "narrative_day_plain",
+                    day="{day}",
+                    project="{project}",
+                ),
+                "dayToday": _t(lang, "day_today"),
+                "dayDate": _t(lang, "day_date", date="{date}"),
+                "kpiSameAsUsualWeek": _t(lang, "kpi_same_as_usual_week"),
+                "vsUsualWeek": _t(lang, "kpi_vs_usual_week"),
                 "projectSection": _t(lang, "project_section"),
+                "projectsMore": _t(lang, "projects_more", count="{count}", pct="{pct}"),
                 "share": _t(lang, "share"),
                 "tokens": _t(lang, "tokens"),
                 "unknown": _t(lang, "unknown"),
@@ -1456,22 +1562,20 @@ def _share_config_json(lang: str, *, interactive: bool = False) -> str:
                 "trendPartialWeek": _t(lang, "trend_partial_week", days="{days}"),
                 "trendIncompleteWeek": _t(lang, "trend_incomplete_week"),
                 "compositionOutput": _t(lang, "composition_output"),
-                "duration": _t(lang, "duration"),
+                "conversation": _t(lang, "conversation"),
                 "dailyChartTitle": _t(lang, "daily_chart_title"),
                 "dailyChartModeTokens": _t(lang, "daily_chart_mode_tokens"),
                 "dailyChartModeCost": _t(lang, "daily_chart_mode_cost"),
                 "dailyChartTotal": _t(lang, "daily_chart_total"),
                 "emptyDaily": _t(lang, "empty_daily"),
                 "emptySessions": _t(lang, "empty_sessions"),
-                "model": _t(lang, "model"),
-                "project": _t(lang, "project"),
                 "pricingAllPriced": _t(lang, "pricing_all_priced"),
                 "pricingHint": _t(lang, "pricing_hint"),
                 "pricingModelSeparator": "、" if lang.startswith("zh") else ", ",
                 "pricingPriced": _t(lang, "pricing_priced"),
                 "pricingUnpriced": _t(lang, "pricing_unpriced"),
                 "rank": _t(lang, "rank"),
-                "startTime": _t(lang, "start_time"),
+                "sessionDispatched": _t(lang, "session_dispatched"),
                 "trendCompareDown": _t(lang, "trend_compare_down", week="{week}", pct="{pct}"),
                 "trendCompareFirst": _t(lang, "trend_compare_first"),
                 "trendCompareFlat": _t(lang, "trend_compare_flat", week="{week}"),
@@ -1481,7 +1585,7 @@ def _share_config_json(lang: str, *, interactive: bool = False) -> str:
                 "trendWeekInProgress": _t(lang, "trend_week_in_progress"),
             }
         )
-    return json.dumps(share_config, ensure_ascii=False).replace("</", "<\\/")
+    return script_json(share_config)
 
 
 def _csv_cost(value: float | None) -> str:
@@ -1553,7 +1657,7 @@ def _render_styles() -> str:
 
 def _render_scripts(share_config_json: str) -> str:
     report_js = REPORT_JS_TEMPLATE.replace("__SHARE_CONFIG_JSON__", share_config_json)
-    return f"{HTML_TO_IMAGE_UMD}\n{report_js}\n{REPORT_DAILY_CHART_JS}\n{REPORT_FILTER_JS}"
+    return f"{HTML_TO_IMAGE_UMD}\n{report_js}\n{REPORT_DAILY_CHART_JS}\n{REPORT_QUOTA_JS}\n{REPORT_FILTER_JS}\n{REPORT_SHARE_JS}"
 
 
 def generate_html(
@@ -1572,45 +1676,40 @@ def generate_html(
     )
     has_cube = isinstance(report_data.get("cube"), Mapping)
     share_config_json = _share_config_json(lang, interactive=has_cube)
-    csv_data_json = json.dumps(_build_csv_data(report_data, lang), ensure_ascii=False).replace(
-        "</", "<\\/"
-    )
-    masked_csv_data_json = json.dumps(
-        _build_csv_data(report_data, lang, mask_projects=True), ensure_ascii=False
-    ).replace("</", "<\\/")
+    csv_data_json = script_json(_build_csv_data(report_data, lang))
+    masked_csv_data_json = script_json(_build_csv_data(report_data, lang, mask_projects=True))
     cube_data_node = ""
     if "cube" in report_data:
-        cube_data_json = json.dumps(
-            report_data["cube"], ensure_ascii=False, separators=(",", ":")
-        ).replace("</", "<\\/")
+        slots = project_slots(report_data)
+        # Slots line up with cube.projects, so masking the names masks everything.
+        cube_data = {
+            **report_data["cube"],
+            "project_slots": [slots.get(str(name), 0) for name in report_data["cube"]["projects"]],
+        }
+        cube_data_json = script_json(cube_data)
         cube_data_node = (
             f'<script type="application/json" id="usage-cube-data">{cube_data_json}</script>\n'
         )
     session_data_node = ""
     if "sessions" in report_data:
-        session_data_json = json.dumps(
-            report_data["sessions"], ensure_ascii=False, separators=(",", ":")
-        ).replace("</", "<\\/")
+        session_data_json = script_json(report_data["sessions"])
         session_data_node = f'<script type="application/json" id="usage-session-data">{session_data_json}</script>\n'
     title = _t(lang, "title")
     detail_sections = ""
     fixed_sections = ""
     if not is_empty:
-        insight_surface = _render_insight_surface(report_data, lang)
-        ledger_section = render_ledger(report_data, lang)
         detail_sections = (
-            f"{insight_surface.rstrip()}\n"
+            f"{render_quota_sections(report_data)}"
+            f'  <p class="detail-head">{_escape(_t(lang, "detail_head"))}</p>\n'
             f"  {_render_trend_section(report_data, lang, date_to)}\n"
             f"  {_render_tools_section(report_data, lang)}\n"
-            f"  {_render_composition_section(report_data, lang).strip()}\n"
             f"  {_render_project_section(report_data, lang)}\n"
             f"  {_render_session_section(report_data, lang)}\n"
             f"  {_render_appendix(report_data, lang)}\n"
         )
         fixed_sections = (
             f"  {_render_contribution_section(report_data, lang)}\n"
-            f"{('  ' + ledger_section + chr(10)) if ledger_section else ''}"
-            f"  {_render_persona_section(report_data, lang)}{_render_recent_titles_section(report_data, lang)}\n"
+            f"  {_render_persona_section(report_data, lang)}\n"
             f"  {_render_wrapped_section(report_data, lang)}\n"
         )
     elif report_data.get("claude_missing_dates"):
@@ -1632,16 +1731,19 @@ def generate_html(
 <body{default_range_attr}>
 <main class="wrap">
   {_render_header(report_data, lang, title, generated_at, is_empty)}
-  {_render_share_dialog(lang)}
+  {render_share_dialog(lang)}
   <div class="filter-scope">
   {_date_filter(report_data, lang)}
+  <div class="summary-band">
+  {_render_narrative(report_data, lang, is_empty)}
   {_render_cards_section(cards, interactive=has_cube)}
+  </div>
 {detail_sections}  </div>
 {fixed_sections}  {_render_sponsor_section(lang)}
 </main>
 <script type="application/json" id="usage-csv-data">{csv_data_json}</script>
 <script type="application/json" id="usage-masked-csv-data">{masked_csv_data_json}</script>
-{cube_data_node}{session_data_node}<script>
+{cube_data_node}{session_data_node}{quota_data_node(report_data)}<script>
 {_render_scripts(share_config_json)}
 </script>
 </body>
@@ -1667,6 +1769,8 @@ def save_and_open(
     path.write_text(
         generate_html(data, language=language, default_range=default_range),
         encoding="utf-8",
+        # A title cut in the middle of an emoji cannot be encoded.
+        errors="replace",
     )
     path.chmod(0o600)
     if out_path is None:

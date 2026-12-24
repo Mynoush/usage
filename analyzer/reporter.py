@@ -10,7 +10,6 @@ import contextlib
 from bisect import bisect_right
 from collections import defaultdict
 from collections.abc import Iterator, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 import json
@@ -23,7 +22,8 @@ import threading
 import time
 from typing import Any, NotRequired, TypedDict, cast
 
-from loaders import agy_loader, cache_quarantine, codex_loader
+from loaders import agy_loader, cache_quarantine, codex_loader, history_loader
+from loaders.claude_paths import claude_config_dirs
 from analyzer import claude_activity, persona_loader
 from analyzer import subscription
 from adapters import agy, claude, codex, grok, muse
@@ -32,7 +32,15 @@ from usage_common.file_lock import LockTimeout, exclusive_file_lock
 from usage_common.pricing import calculate_cost, is_model_priced
 
 from .aggregator import aggregate_sessions
-from . import diagnoser, dispatch_ledger, ledger_backfill, ledger_legacy_backfill, usage_snapshot
+from . import (
+    diagnoser,
+    dispatch_ledger,
+    ledger_backfill,
+    ledger_legacy_backfill,
+    quota_projects,
+    quota_usage,
+    usage_snapshot,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -141,7 +149,8 @@ class TopSessionReportRow(TypedDict):
     duration_min: float
     tokens: int
     cost: float
-    weekly_quota_pct: float | None
+    title: NotRequired[str]
+    dispatched: NotRequired[bool]
 
 
 class CubeAgentData(TypedDict):
@@ -156,8 +165,9 @@ class CubeModelData(TypedDict):
 
 class CubePrevData(TypedDict):
     period: str
-    tokens: int
+    tokens: float
     cost: float
+    usual_week: NotRequired[bool]
 
 
 class CubeReportData(TypedDict):
@@ -182,15 +192,17 @@ class SessionRowData(TypedDict):
     duration_min: float
     tokens: int
     cost: float
+    title: NotRequired[str]
+    dispatched: NotRequired[bool]
 
 
 class ComparisonReportData(TypedDict):
     period: str
     has_prev: bool
-    prev_tokens: int
+    prev_tokens: float
     prev_cost: float
-    prev_projects: list[str]
-    prev_model_share: dict[str, float]
+    # Set when the baseline is an average week over the previous four, not the previous period.
+    usual_week: NotRequired[bool]
 
 
 class PersonaReportData(TypedDict):
@@ -269,6 +281,9 @@ class ReportData(_ReportDataRequired, total=False):
     cube: CubeReportData
     sessions: list[SessionRowData]
     dispatch_ledger: dispatch_ledger.LedgerData
+    quota_usage: quota_usage.QuotaUsage
+    quota_projects: list[quota_projects.QuotaProjects]
+    weekly_quotas: list[quota_projects.WeeklyQuota]
 
 
 @dataclass(frozen=True)
@@ -290,6 +305,7 @@ PERIOD_SPECS: dict[str, _PeriodSpec] = {
     "all": _PeriodSpec(persona_days=3650, has_comparison=False),
 }
 # 未知 period 的保底：與收斂前各名單對未列出 period 的行為一致。
+_USUAL_WEEKS = 4
 _DEFAULT_PERIOD_SPEC = _PeriodSpec(persona_days=30, has_comparison=False)
 
 
@@ -330,8 +346,8 @@ def _load_agent_entries(
     agent: AgentInfo,
     hours_back: int = 0,
 ) -> list[UsageEntry]:
-    if hours_back > 0 and agent.id == "claude-code":
-        return _load_recent_claude_entries(hours_back)
+    if agent.id == "claude-code":
+        return _load_claude_entries(hours_back)
     if agent.id == "codex":
         return _load_codex_entries(hours_back)
     loader = AGENT_LOADERS.get(agent.id)
@@ -355,41 +371,39 @@ def load_history_entries(
     ]
 
 
-def _load_recent_claude_entries(hours_back: int) -> list[UsageEntry]:
-    entries: list[UsageEntry] = []
-    seen: set[str] = set()
-    cutoff = datetime.now(timezone.utc) - timedelta(hours=hours_back)
-    cutoff_ts = cutoff.timestamp()
-    jobs: list[tuple[Path, Path]] = []
-    for base_dir in claude.get_claude_dirs():
-        base = Path(base_dir)
-        if not base.is_dir():
-            continue
-        for jsonl_path in base.rglob("*.jsonl"):
-            try:
-                if jsonl_path.stat().st_mtime < cutoff_ts:
-                    continue
-            except OSError:
-                continue
-            jobs.append((jsonl_path, base))
-    with ThreadPoolExecutor(max_workers=8) as executor:
-        results = executor.map(lambda job: _parse_claude_file(job[0], job[1], cutoff), jobs)
-        for parsed in results:
-            for entry in parsed:
-                if entry.dedup_key in seen:
-                    continue
-                seen.add(entry.dedup_key)
-                entries.append(entry)
+def _load_claude_entries(hours_back: int) -> list[UsageEntry]:
+    """Read through history_loader's disk cache; a full parse takes 20+ seconds on big logs."""
+    entries: list[Any] = [
+        claude.UsageEntry(
+            timestamp=entry.timestamp,
+            session_id=entry.session_id,
+            message_id=entry.message_id,
+            request_id=entry.request_id,
+            model=entry.model,
+            input_tokens=entry.input_tokens,
+            output_tokens=entry.output_tokens,
+            cache_creation_tokens=entry.cache_creation_tokens,
+            cache_read_tokens=entry.cache_read_tokens,
+            cost_usd=entry.cost_usd,
+            project=entry.project,
+            agent_id="claude-code",
+            cache_creation_1h_tokens=entry.cache_creation_1h_tokens,
+        )
+        for entry in history_loader.load_entries(hours_back=hours_back)
+    ]
+    # With CLAUDE_CONFIG_DIR set, history_loader skips the default folders the report also covers.
+    cached_dirs = {path / "projects" for path in claude_config_dirs()}
+    extra_dirs = {Path(path) for path in claude.get_claude_dirs()} - cached_dirs
+    seen = {entry.dedup_key for entry in entries}
+    cutoff = datetime.now(timezone.utc) - timedelta(hours=hours_back) if hours_back > 0 else None
+    for base in extra_dirs:
+        for path in base.rglob("*.jsonl"):
+            with contextlib.suppress(OSError):
+                if cutoff is None or path.stat().st_mtime >= cutoff.timestamp():
+                    project = claude.extract_project_from_dir(path, base)
+                    claude.parse_jsonl(path, project, entries, seen, cutoff, projects_dir=base)
     entries.sort(key=lambda entry: entry.timestamp)
     return entries
-
-
-def _parse_claude_file(path: Path, base: Path, cutoff: datetime) -> list[UsageEntry]:
-    parsed: list[UsageEntry] = []
-    local_seen: set[str] = set()
-    fallback_project = claude.extract_project_from_dir(path, base)
-    claude.parse_jsonl(path, fallback_project, parsed, local_seen, cutoff)
-    return parsed
 
 
 def _load_codex_entries(hours_back: int) -> list[UsageEntry]:
@@ -421,16 +435,17 @@ def _round_cost(value: float) -> float:
     return round(value, 4)
 
 
-def _load_persona_for_period(period: str) -> PersonaReportData | None:
+def _load_persona_for_period(period: str) -> tuple[PersonaReportData | None, dict[str, str]]:
+    """Return the persona and every conversation title found in the same pass."""
     days_back = _period_spec(period).persona_days
     try:
         profile = persona_loader.load_report_profile(days_back)
     except Exception:
-        return None
+        return None, {}
     return {
         "hour_histogram": list(profile.hour_histogram),
         "recent_titles": list(profile.recent_titles),
-    }
+    }, profile.titles_by_session
 
 
 def _empty_comparison(period: str) -> ComparisonReportData:
@@ -439,9 +454,12 @@ def _empty_comparison(period: str) -> ComparisonReportData:
         "has_prev": False,
         "prev_tokens": 0,
         "prev_cost": 0.0,
-        "prev_projects": [],
-        "prev_model_share": {},
     }
+
+
+def _comparison_days(period: str, date_from: date, date_to: date) -> int:
+    """Return how many days before ``date_from`` the comparison may need."""
+    return 7 * _USUAL_WEEKS if period == "last7" else (date_to - date_from).days + 1
 
 
 def _build_comparison(
@@ -450,6 +468,7 @@ def _build_comparison(
     period: str,
     date_from: date,
     date_to: date,
+    first_recorded: date | None = None,
 ) -> ComparisonReportData:
     if not _period_spec(period).has_comparison:
         return _empty_comparison(period)
@@ -457,28 +476,28 @@ def _build_comparison(
     total_days = (date_to - date_from).days + 1
     prev_date_to = date_from - timedelta(days=1)
     prev_date_from = prev_date_to - timedelta(days=total_days - 1)
+    # One week swings too much to be a baseline, so 7 days compare with the four before them.
+    usual_from = date_from - timedelta(days=_comparison_days(period, date_from, date_to))
+    usual_week = period == "last7" and first_recorded is not None and first_recorded <= usual_from
+    weeks = 1
+    if usual_week:
+        prev_date_from, weeks = usual_from, _USUAL_WEEKS
     prev_entries = [
         entry for entry in raw_entries if prev_date_from <= entry_dates[id(entry)] <= prev_date_to
     ]
 
     prev_tokens = sum(entry.total_tokens for entry in prev_entries)
     prev_cost = sum(calculate_cost(entry) for entry in prev_entries)
-    prev_projects = sorted({entry.project or "unknown" for entry in prev_entries})
-    model_tokens: dict[str, int] = defaultdict(int)
-    for entry in prev_entries:
-        model_tokens[entry.model or "unknown"] += entry.total_tokens
-    prev_model_share = {
-        model: _pct(tokens, prev_tokens) for model, tokens in sorted(model_tokens.items())
-    }
 
-    return {
+    result: ComparisonReportData = {
         "period": period,
         "has_prev": bool(prev_entries),
-        "prev_tokens": prev_tokens,
-        "prev_cost": _round_cost(prev_cost),
-        "prev_projects": prev_projects,
-        "prev_model_share": prev_model_share,
+        "prev_tokens": prev_tokens / weeks if usual_week else prev_tokens,
+        "prev_cost": _round_cost(prev_cost / weeks),
     }
+    if usual_week:
+        result["usual_week"] = True
+    return result
 
 
 def _top_project(project_tokens: dict[str, int]) -> str | None:
@@ -593,12 +612,17 @@ def _year_day_from_json(value: object) -> _YearDay | None:
         or isinstance(sessions, bool)
     ):
         return None
+    agent_tokens = _token_map(value.get("agent_tokens"))
+    model_tokens = _token_map(value.get("model_tokens"))
+    # The earliest days did not record agents.
+    if not agent_tokens or agent_tokens.get("antigravity", 0) > 0:
+        model_tokens = _normalize_model_tokens(model_tokens)
     day: _YearDay = {
         "total_tokens": total_tokens,
         "cost": float(cost),
-        "model_tokens": _normalize_model_tokens(_token_map(value.get("model_tokens"))),
+        "model_tokens": model_tokens,
         "project_tokens": _normalize_project_tokens(_token_map(value.get("project_tokens"))),
-        "agent_tokens": _token_map(value.get("agent_tokens")),
+        "agent_tokens": agent_tokens,
         "sessions": sessions,
     }
     if "agent_versions" in value:
@@ -643,7 +667,8 @@ def _year_ledger_guard() -> Iterator[None]:
                 _year_ledger_lock_depth -= 1
 
 
-def _read_year_ledger() -> _YearLedger:
+def _read_year_ledger(*, strict: bool = False) -> _YearLedger:
+    """Read the ledger; strict raises when it exists but cannot be read right now."""
     try:
         with _year_ledger_guard():
             ledger = _read_year_ledger_unlocked()
@@ -652,13 +677,23 @@ def _read_year_ledger() -> _YearLedger:
             return ledger
     except LockTimeout:
         return _read_year_ledger_unlocked(quarantine_bad_file=False)
+    except OSError:
+        if strict:
+            raise
+        return _empty_year_ledger()
 
 
 def _read_year_ledger_unlocked(*, quarantine_bad_file: bool = True) -> _YearLedger:
     try:
         with YEAR_LEDGER_PATH.open(encoding="utf-8") as file:
             ledger = json.load(file)
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+    except FileNotFoundError:
+        return _empty_year_ledger()
+    except OSError:
+        if quarantine_bad_file:
+            raise
+        return _empty_year_ledger()
+    except (UnicodeDecodeError, json.JSONDecodeError):
         if os.environ.get("USAGE_DEBUG") == "1":
             logger.warning(
                 "failed to read year ledger %s",
@@ -736,23 +771,26 @@ def _new_year_day() -> _YearDay:
     }
 
 
-def _aggregate_year_days(entries: list[UsageEntry]) -> dict[str, _YearDay]:
+def _aggregate_year_days(
+    entries: list[UsageEntry], entry_dates: Mapping[int, date] | None = None
+) -> dict[str, _YearDay]:
     days: dict[str, _YearDay] = {}
     session_ids: dict[str, set[str]] = defaultdict(set)
     for entry in entries:
-        day_key = _entry_date(entry).isoformat()
-        day = days.setdefault(day_key, _new_year_day())
+        day = _entry_date(entry) if entry_dates is None else entry_dates[id(entry)]
+        day_key = day.isoformat()
+        totals = days.setdefault(day_key, _new_year_day())
         entry_tokens = entry.total_tokens
-        day["total_tokens"] += entry_tokens
-        day["cost"] += calculate_cost(entry)
-        day["model_tokens"][entry.model or "unknown"] = (
-            day["model_tokens"].get(entry.model or "unknown", 0) + entry_tokens
+        totals["total_tokens"] += entry_tokens
+        totals["cost"] += calculate_cost(entry)
+        totals["model_tokens"][entry.model or "unknown"] = (
+            totals["model_tokens"].get(entry.model or "unknown", 0) + entry_tokens
         )
-        day["project_tokens"][entry.project or "unknown"] = (
-            day["project_tokens"].get(entry.project or "unknown", 0) + entry_tokens
+        totals["project_tokens"][entry.project or "unknown"] = (
+            totals["project_tokens"].get(entry.project or "unknown", 0) + entry_tokens
         )
-        day["agent_tokens"][entry.agent_id or "unknown"] = (
-            day["agent_tokens"].get(entry.agent_id or "unknown", 0) + entry_tokens
+        totals["agent_tokens"][entry.agent_id or "unknown"] = (
+            totals["agent_tokens"].get(entry.agent_id or "unknown", 0) + entry_tokens
         )
         session_ids[day_key].add(entry.session_id)
 
@@ -798,7 +836,8 @@ def _merge_year_ledger(
     trim_before: date,
 ) -> _YearLedger:
     with _year_ledger_guard():
-        ledger = _read_year_ledger()
+        # Writing after a failed read would replace the saved history.
+        ledger = _read_year_ledger(strict=True)
         days = ledger["days"]
         lowered = _merge_year_days(days, current_days)
 
@@ -956,7 +995,7 @@ def _build_year_data(agents: list[AgentInfo]) -> tuple[YearReportData, bool]:
             current_days,
             trim_before=grid_start - timedelta(days=_YEAR_LEDGER_TRIM_BUFFER_DAYS),
         )
-    except LockTimeout:
+    except (LockTimeout, OSError):
         ledger = _read_year_ledger_unlocked(quarantine_bad_file=False)
         _merge_year_days(ledger["days"], current_days)
         cacheable = False
@@ -978,13 +1017,13 @@ def persist_year_entries(entries: list[UsageEntry], today: date) -> _YearLedger:
 
 
 def _load_year_data_cached(agents: list[AgentInfo], *, refresh: bool = False) -> YearReportData:
-    cached = None if refresh else _read_year_cache()
+    cached = None if refresh else _read_year_cache(agents)
     if cached is not None:
         return _year_with_activity(cast(YearReportData, cached), claude_activity.activity_dates())
 
     data, cacheable = _build_year_data(agents)
     if cacheable:
-        _write_year_cache(data)
+        _write_year_cache(data, agents)
     return data
 
 
@@ -1060,7 +1099,15 @@ def _year_with_activity(data: YearReportData, dates: frozenset[date]) -> YearRep
     }
 
 
-def _read_year_cache() -> dict[str, Any] | None:
+def _year_cache_scope(agents: list[AgentInfo]) -> dict[str, Any]:
+    """The day and agents a cached year covers; a change in either needs a rebuild."""
+    return {
+        "today": datetime.now().astimezone().date().isoformat(),
+        "agents": sorted(agent.id for agent in agents),
+    }
+
+
+def _read_year_cache(agents: list[AgentInfo]) -> dict[str, Any] | None:
     try:
         with YEAR_CACHE_PATH.open(encoding="utf-8") as file:
             cache = json.load(file)
@@ -1074,6 +1121,9 @@ def _read_year_cache() -> dict[str, Any] | None:
     if cache.get("schema_version") != _YEAR_CACHE_SCHEMA:
         return None
 
+    if cache.get("scope") != _year_cache_scope(agents):
+        return None
+
     cached_at = cache.get("cached_at")
     if not isinstance(cached_at, int | float):
         return None
@@ -1084,7 +1134,7 @@ def _read_year_cache() -> dict[str, Any] | None:
     return data if isinstance(data, dict) else None
 
 
-def _write_year_cache(data: YearReportData) -> None:
+def _write_year_cache(data: YearReportData, agents: list[AgentInfo]) -> None:
     tmp_path: str | None = None
     try:
         YEAR_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -1092,6 +1142,7 @@ def _write_year_cache(data: YearReportData) -> None:
         payload = {
             "schema_version": _YEAR_CACHE_SCHEMA,
             "cached_at": time.time(),
+            "scope": _year_cache_scope(agents),
             # Activity is read afresh per report, so disk retains token-only counts, streaks and levels.
             "data": _year_with_activity(data, frozenset()),
         }
@@ -1163,8 +1214,7 @@ def build_report_data(agents: list[AgentInfo], period: str = "month") -> ReportD
     fixed_period = date_from is not None
     hours_back = 0 if date_from is None else ((date_to - date_from).days + 2) * 24
     if date_from is not None and _period_spec(period).has_comparison:
-        total_days_for_comparison = (date_to - date_from).days + 1
-        prev_date_from = date_from - timedelta(days=total_days_for_comparison)
+        prev_date_from = date_from - timedelta(days=_comparison_days(period, date_from, date_to))
         hours_back = ((date_to - prev_date_from).days + 2) * 24
 
     weekly_preloaded = (
@@ -1179,29 +1229,29 @@ def build_report_data(agents: list[AgentInfo], period: str = "month") -> ReportD
 
     ledger_days = _read_year_ledger()["days"]
     activity_dates = claude_activity.activity_dates()
+    earliest_live = min(entry_dates.values()) if entry_dates else None
+    earliest_snap = usage_snapshot.earliest_date()
+    earliest_ledger = min(
+        (
+            date.fromisoformat(day)
+            for day, value in ledger_days.items()
+            if any(tokens > 0 for tokens in value["agent_tokens"].values())
+        ),
+        default=None,
+    )
+    earliest_candidates = [
+        day for day in (earliest_live, earliest_snap, earliest_ledger) if day is not None
+    ]
+    first_recorded = min(earliest_candidates, default=None)
     if date_from is None:
-        earliest_live = min(entry_dates.values()) if entry_dates else None
-        earliest_snap = usage_snapshot.earliest_date()
-        earliest_ledger = min(
-            (
-                date.fromisoformat(day)
-                for day, value in ledger_days.items()
-                if any(tokens > 0 for tokens in value["agent_tokens"].values())
-            ),
-            default=None,
-        )
         earliest_activity = min((day for day in activity_dates if day <= date_to), default=None)
-        earliest_candidates = [
-            day
-            for day in (earliest_live, earliest_snap, earliest_ledger, earliest_activity)
-            if day is not None
-        ]
+        if earliest_activity is not None:
+            earliest_candidates.append(earliest_activity)
         date_from = min(earliest_candidates) if earliest_candidates else date_to
 
     span_from = date_from
     if _period_spec(period).has_comparison:
-        comparison_days = (date_to - date_from).days + 1
-        span_from = date_from - timedelta(days=comparison_days)
+        span_from = date_from - timedelta(days=_comparison_days(period, date_from, date_to))
     span_to = date_to
     if entry_dates:
         span_from = min(span_from, min(entry_dates.values()))
@@ -1212,6 +1262,39 @@ def build_report_data(agents: list[AgentInfo], period: str = "month") -> ReportD
     raw_entries, entry_dates = ledger_backfill.merge_with_ledger(
         raw_entries, entry_dates, ledger_days, span_from, span_to
     )
+
+    now = datetime.now().astimezone(timezone.utc)
+    weekly_entries = raw_entries if weekly_preloaded is None else weekly_preloaded
+    weekly_entries = [
+        entry for entry in weekly_entries if not ledger_backfill.is_ledger_entry(entry)
+    ]
+    windows = dispatch_ledger.load_windows() if weekly_entries else {}
+    group_estimates, reset_sessions = dispatch_ledger.estimate_sessions(
+        weekly_entries, windows, now
+    )
+    # A reading from before the last reset describes a week that is already over.
+    used_pct = {key: window.used_pct for key, window in windows.items() if window.resets_at > now}
+    ledger_data = dispatch_ledger.build_ledger(group_estimates, now, reset_sessions, used_pct)
+    ledger_owners = ledger_data.get("owners", {})
+    ledger_titles = ledger_data.get("owner_titles", {})
+    # A short report must still see the folders Claude worked in earlier in the week.
+    claude_projects = {
+        entry.project
+        for entry in (*raw_entries, *weekly_entries)
+        if entry.agent_id == "claude-code"
+    }
+    quota_entries = quota_usage.credit_scratch_projects(
+        weekly_entries, ledger_owners, claude_projects
+    )
+    # The snapshot keeps the folder names as recorded; only this report credits the sender.
+    recorded_entries = raw_entries
+    raw_entries = quota_usage.credit_scratch_projects(
+        recorded_entries, ledger_owners, claude_projects
+    )
+    entry_dates |= {
+        id(credited): entry_dates[id(recorded)]
+        for recorded, credited in zip(recorded_entries, raw_entries, strict=True)
+    }
 
     entries = [entry for entry in raw_entries if date_from <= entry_dates[id(entry)] <= date_to]
 
@@ -1241,7 +1324,9 @@ def build_report_data(agents: list[AgentInfo], period: str = "month") -> ReportD
     )
     claude_missing_days = len(claude_missing_dates)
     total_days = (date_to - date_from).days + 1
-    comparison = _build_comparison(raw_entries, entry_dates, period, date_from, date_to)
+    comparison = _build_comparison(
+        raw_entries, entry_dates, period, date_from, date_to, first_recorded
+    )
 
     by_agent_totals: dict[str, dict[str, Any]] = defaultdict(
         lambda: {
@@ -1505,6 +1590,8 @@ def build_report_data(agents: list[AgentInfo], period: str = "month") -> ReportD
             "tokens": comparison["prev_tokens"],
             "cost": comparison["prev_cost"],
         }
+        if comparison.get("usual_week"):
+            cube["prev"]["usual_week"] = True
 
     daily_trend: list[DailyTrendPoint] = []
     cursor = date_from
@@ -1520,57 +1607,100 @@ def build_report_data(agents: list[AgentInfo], period: str = "month") -> ReportD
         cursor += timedelta(days=1)
 
     top_sessions: list[TopSessionReportRow] = []
-    now = datetime.now().astimezone(timezone.utc)
-    weekly_entries = raw_entries if weekly_preloaded is None else weekly_preloaded
-    weekly_entries = [
-        entry for entry in weekly_entries if not ledger_backfill.is_ledger_entry(entry)
-    ]
-    windows = dispatch_ledger.load_windows() if weekly_entries else {}
-    group_estimates, reset_sessions = dispatch_ledger.estimate_sessions(
-        weekly_entries, windows, now
-    )
-    estimates: dict[tuple[str, str], float] = {}
-    for (agent_id, session_id, _), value in group_estimates.items():
-        key = (agent_id, session_id)
-        estimates[key] = estimates.get(key, 0.0) + value
+    persona_data, titles_by_session = _load_persona_for_period(period)
+
     sessions_by_cost = sorted(
         aggregate_sessions(real_entries), key=lambda session: session.cost_usd, reverse=True
     )
     sessions_by_tokens = sorted(
         sessions_by_cost, key=lambda session: session.total_tokens, reverse=True
     )
+    # Only the top 5 sessions per day can ever appear in any filtered top-5 table;
+    # keep titles out of the rest so shareable HTML doesn't leak thousands of unseen titles.
+    day_counts: dict[int, int] = defaultdict(int)
+    top5_per_day: set[int] = set()
+    session_date_indices: dict[int, tuple[str, int]] = {}
+    for session in sessions_by_tokens:
+        start_time = _session_start_text(session.start_time)
+        date_idx = max(0, bisect_right(cube_dates, start_time[:10]) - 1)
+        session_date_indices[id(session)] = (start_time, date_idx)
+        day_counts[date_idx] += 1
+        if day_counts[date_idx] <= 5:
+            top5_per_day.add(id(session))
+
+    def _session_title_and_dispatch(session: Any, include_title: bool) -> tuple[str, bool]:
+        owner = ledger_owners.get((session.agent_id, session.session_id))
+        if owner:
+            if not include_title:
+                return "", True
+            raw = titles_by_session.get(owner) or ledger_titles.get(owner, "")
+            return raw.strip(), True
+        if include_title and session.agent_id == "claude-code":
+            return titles_by_session.get(session.session_id, "").strip(), False
+        return "", False
+
+    def _attach_session_extras(
+        row: TopSessionReportRow | SessionRowData, session: Any, *, include_title: bool
+    ) -> None:
+        title, dispatched = _session_title_and_dispatch(session, include_title)
+        if title:
+            row["title"] = title
+        if dispatched:
+            row["dispatched"] = True
+
     for session in sessions_by_tokens[:5]:
         session_row: TopSessionReportRow = {
-            "start_time": _session_start_text(session.start_time),
+            "start_time": session_date_indices[id(session)][0],
             "project": session.project or "unknown",
             "model": session.model or "unknown",
             "duration_min": session.duration_minutes,
             "tokens": session.total_tokens,
             "cost": _round_cost(session.cost_usd),
-            "weekly_quota_pct": estimates.get((session.agent_id, session.session_id)),
         }
+        _attach_session_extras(session_row, session, include_title=True)
         top_sessions.append(session_row)
 
     session_rows: list[SessionRowData] = []
     for session in sessions_by_cost:
-        start_time = _session_start_text(session.start_time)
-        session_rows.append(
-            {
-                "date_idx": max(0, bisect_right(cube_dates, start_time[:10]) - 1),
-                "project_idx": project_indices[session.project or "unknown"],
-                "model_idx": model_indices[session.model or "unknown"],
-                "start_time": start_time,
-                "duration_min": session.duration_minutes,
-                "tokens": session.total_tokens,
-                "cost": _round_cost(session.cost_usd),
-            }
-        )
+        start_time, date_idx = session_date_indices[id(session)]
+        row_data: SessionRowData = {
+            "date_idx": date_idx,
+            "project_idx": project_indices[session.project or "unknown"],
+            "model_idx": model_indices[session.model or "unknown"],
+            "start_time": start_time,
+            "duration_min": session.duration_minutes,
+            "tokens": session.total_tokens,
+            "cost": _round_cost(session.cost_usd),
+        }
+        _attach_session_extras(row_data, session, include_title=id(session) in top5_per_day)
+        session_rows.append(row_data)
 
-    snapshot = usage_snapshot.record_entries(real_entries, entry_dates=entry_dates)
+    recorded_entries = [
+        entry
+        for entry in recorded_entries
+        if date_from <= entry_dates[id(entry)] <= date_to
+        and not ledger_backfill.is_ledger_entry(entry)
+    ]
+    snapshot = usage_snapshot.record_entries(recorded_entries, entry_dates=entry_dates)
     year_data = _load_year_data_cached(
         agents,
-        refresh=_has_verified_year_recount(snapshot, ledger_days, real_entries, entry_dates, today),
+        refresh=_has_verified_year_recount(
+            snapshot, ledger_days, recorded_entries, entry_dates, today
+        ),
     )
+    if period == "all":
+        # This report already holds every day, so its yearly part must add up to the totals
+        # above instead of coming from a cache that lags behind and keeps retired counts.
+        grid_start, grid_end = _year_grid_bounds(today)
+        year_data = _build_year_output_from_ledger(
+            {
+                "schema_version": _YEAR_LEDGER_SCHEMA,
+                "days": _aggregate_year_days(entries, entry_dates),
+            },
+            grid_start=grid_start,
+            grid_end=grid_end,
+            today=today,
+        )
 
     return {
         "period": period,
@@ -1601,15 +1731,22 @@ def build_report_data(agents: list[AgentInfo], period: str = "month") -> ReportD
         "sessions": session_rows,
         "daily_trend": daily_trend,
         "top_sessions": top_sessions,
-        "dispatch_ledger": dispatch_ledger.build_ledger(
-            group_estimates,
+        "dispatch_ledger": ledger_data,
+        "quota_usage": quota_usage.build_quota_usage(
+            quota_entries,
+            windows,
             now,
-            reset_sessions,
-            {key: window.used_pct for key, window in windows.items()},
+            ledger_owners,
+            {**ledger_titles, **titles_by_session},
+            project_indices,
+        ),
+        "weekly_quotas": quota_projects.build_weekly_quotas(windows, now),
+        "quota_projects": quota_projects.build_quota_projects(
+            group_estimates, used_pct, quota_entries
         ),
         "comparison": comparison,
         "subscriptions": subscription.load_subscriptions(),
-        "persona": _load_persona_for_period(period),
+        "persona": persona_data,
         "contribution": year_data["contribution"],
         "wrapped": year_data["wrapped"],
     }

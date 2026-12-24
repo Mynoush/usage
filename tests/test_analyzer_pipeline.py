@@ -164,6 +164,7 @@ def test_load_year_data_cached_uses_fresh_cache(
             {
                 "schema_version": reporter._YEAR_CACHE_SCHEMA,
                 "cached_at": time.time(),
+                "scope": reporter._year_cache_scope([]),
                 "data": payload,
             }
         ),
@@ -193,7 +194,7 @@ def test_load_year_data_cached_keeps_fresh_cache_while_agy_ledger_day_is_unverif
     ledger["days"][when.date().isoformat()] = day
     reporter._write_year_ledger(ledger)
     payload = _empty_year_payload()
-    reporter._write_year_cache(cast(reporter.YearReportData, payload))
+    reporter._write_year_cache(cast(reporter.YearReportData, payload), [])
 
     def fail_build_year_data(_agents: list[AgentInfo]) -> dict[str, Any]:
         raise AssertionError("an unverified stale ledger day should not bypass the year cache")
@@ -318,6 +319,7 @@ def test_html_panels_expose_analyze_action() -> None:
         "christmas_eve.html",
         "sun_moon_lake.html",
         "sky_lanterns.html",
+        "shoji.html",
         "win95.html",
     }
 
@@ -461,6 +463,7 @@ def test_app_analyze_uses_project_range_period(
 
 def test_analysis_period_from_project_range() -> None:
     assert menubar._analysis_period_from_project_range("1d") == "today"
+    assert menubar._analysis_period_from_project_range("yesterday") == "yesterday"
     assert menubar._analysis_period_from_project_range("7d") == "last7"
     assert menubar._analysis_period_from_project_range("30d") == "last30"
     assert menubar._analysis_period_from_project_range("all") == "all"
@@ -601,8 +604,6 @@ def test_report_week_includes_previous_period_comparison(monkeypatch: Any) -> No
         "has_prev": True,
         "prev_tokens": 400,
         "prev_cost": 4.0,
-        "prev_projects": ["old", "usage"],
-        "prev_model_share": {"gpt-5-codex": 75.0, "gpt-5-mini": 25.0},
     }
 
 
@@ -672,15 +673,14 @@ def test_report_last7_includes_previous_period_comparison(monkeypatch: Any) -> N
 
     data = reporter.build_report_data([agent], "last7")
 
-    assert calls == {"hours_back": 360}
+    # Loads four earlier weeks, but falls back to the previous week when they have no records.
+    assert calls == {"hours_back": 864}
     assert data["summary"]["total_tokens"] == 600
     assert data["comparison"] == {
         "period": "last7",
         "has_prev": True,
         "prev_tokens": 400,
         "prev_cost": 4.0,
-        "prev_projects": ["old", "usage"],
-        "prev_model_share": {"gpt-5-codex": 75.0, "gpt-5-mini": 25.0},
     }
 
 
@@ -1424,8 +1424,7 @@ def test_build_report_data_by_model_includes_cost_known(monkeypatch: Any) -> Non
     # Mock _load_agent_entries directly to avoid loading real data
     monkeypatch.setattr("analyzer.reporter._load_agent_entries", lambda agent, hours_back: entries)
     monkeypatch.setattr("analyzer.reporter.subscription.load_subscriptions", lambda: [])
-    # Mock _load_persona_for_period to return None directly
-    monkeypatch.setattr("analyzer.reporter._load_persona_for_period", lambda period: None)
+    monkeypatch.setattr("analyzer.reporter._load_persona_for_period", lambda period: (None, {}))
     # cost_known must not depend on real LiteLLM pricing (offline CI has none)
     monkeypatch.setattr(
         "analyzer.reporter.is_model_priced",
@@ -1558,7 +1557,7 @@ def test_year_cache_hit_refreshes_activity_streaks_and_colors(
     assert cached == fresh
     assert reporter.YEAR_CACHE_PATH.read_bytes() == cache_bytes
     original = deepcopy(fresh)
-    reporter._write_year_cache(fresh)
+    reporter._write_year_cache(fresh, agents)
     assert fresh == original
     assert json.loads(reporter.YEAR_CACHE_PATH.read_text())["data"] == baseline
     monkeypatch.setattr(claude_activity, "activity_dates", lambda: frozenset())

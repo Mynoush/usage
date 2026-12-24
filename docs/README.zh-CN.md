@@ -29,7 +29,7 @@
 - **读取你电脑上已有数据：** Claude Code、Codex、Grok CLI、Muse Code 的 token 与费用来自本地日志。Antigravity 配额先问 CLI（命令行工具），查不到就问这台电脑上正在运行的桌面应用，最后才用 CLI 保存的登录身份向 Google 官方接口查询。这些查询都不调用模型。Muse 额度则先运行不调用模型的 `muse usage --json`（Muse 1.4.13 起支持），读不到才退回在空文件夹用 `muse exec` 在后台发送一次小模型调用。
 - **在 token 浪费前提醒：** Claude Code 状态栏会在上下文窗口膨胀和 prompt 缓存变冷前发出提醒。横幅会显示 Claude 或 Codex 故障。
 - **Claude Code 内置辅助：** 侧边面板、读一遍就懂的回复、新会话的进度交接，以及额度感知规划。全部可选。
-- **报告与 25 款主题：** 展示 token 趋势和费用的 HTML 报告，以及 25 款可供选择的面板主题。
+- **报告与 26 款主题：** 展示 token 趋势和费用的 HTML 报告，以及 26 款可供选择的面板主题。
 
 ## 安装
 
@@ -88,7 +88,7 @@ uvx usage-cli
 ### 屏幕显示
 
 - **菜单栏监视器：** 配额快用完时变红提醒。点击即可查看完整的会话、每周和各项目明细。macOS 菜单栏最多显示会话用量最高的三家，按 Claude → Codex → Antigravity → Grok → Muse 排列；面板仍显示全部。配额用完后，菜单栏和状态栏改为显示距离恢复的倒计时。
-- **配额条一眼看懂：** 每个配额都写出倒计时和重置时刻（“将在 2小时 15分钟后重置”、13:40）。配额条上的细线代表时间过了多少，配额条超过细线，就是用得比时间快。那家 AI 在忙时，配额条会一明一暗。
+- **配额条一眼看懂：** 每个配额都写出倒计时和重置时刻（“将在 2小时 15分钟后重置”、13:40）。配额条上的细线代表时间过了多少，配额条超过细线，就是用得比时间快。那家 AI 在忙时，配额条会一明一暗，有些面板则会播放自己的动画。
 - **Antigravity 卡片：** 默认显示 Gemini 配额池。点击“Gemini ⇄”标签可在 Gemini 和 Claude / GPT 之间切换。卡片会记住你的选择。两个配额池各有每周和 5 小时限额。
 - **Grok CLI 卡片：** 从 Grok CLI 本地调试日志读取的每周配额百分比。其 token 用量也会计入费用与项目总计。
 - **Muse Code 卡片：** 显示 5 小时（Session）与每周额度、重置倒计时。除了世界杯 2026，每款主题都有，支持菜单栏项目，以及可选的即将耗尽、已耗尽与已恢复通知。没装 Muse 就自动隐藏。token 与费用仍计入今日费用、项目总计、报告与 CLI。
@@ -133,7 +133,7 @@ uvx usage-cli
 - **额度感知模式（macOS 和 Windows）：** 5 小时额度超过 80%、90%、95%，或周额度超过 95% 时，Claude Code 会收到一行字，写明还剩多少、几点重置。Claude Code、Codex、Antigravity 和 Muse 的额度都会看，每一级在同一个对话里只说一次；提醒过的额度重置时，也会告诉 Claude 一次，且各个额度和模型组分别独立处理，因此用尽的额度只影响运行在其上的工作。Claude Code／Claude API 或 Codex API 官方服务出状况或恢复时，也会通知 Claude，每次状态变化在同一对话里只说一次。每个对话开始时，也会给 Claude 一份各家额度的简短总览。用 `/login` 切换账号后，也会告诉 Claude 一次：先前的 Claude Code 额度提醒已不适用。最近七天内出现的新模型与 Antigravity 额度池，也会在每个对话告诉 Claude 一次，并说明价目表是否已收录。
 - **5 小时自动开始计时：** Claude 用 Haiku、Antigravity 用 Gemini 4 Hydrogen Low、Codex 用最省成本的模型。消耗的额度微乎其微。Claude 与 Codex 的这条消息不会触发你自己设置的 hook，也不会出现在 `claude --resume` 与 `codex resume` 的列表里。
 - **面板：** 切换到其他 App 时也不会消失；再次点击菜单栏图标或按 Esc 键即可关闭。卡片顺序在所有包含配额卡的主题间共享（除 World Cup 2026 之外），并在重启后保留。
-- **HTML 报告：** “最近在做什么”一区列出 Claude Code 为你近期对话取的名字，遮蔽功能也会涵盖这些标题。
+- **HTML 报告：** 看得到哪些对话用掉最多每周额度，用的是 Claude Code 给对话取的名字。遮蔽项目名称时，这些标题也会一起遮住。
 - **AI 工具版本更新：** 未审核的项目显示原始来源文本。保留完整历史。
 - **更新说明：** 更新后第一次打开，会用你的界面语言显示该版本改了什么，只显示一次；全新安装跳过。
 
@@ -172,14 +172,14 @@ uvx usage-cli
 
 ## 主题图库
 
-直接在界面中切换 **25 个视觉主题**：
+直接在界面中切换 **26 个视觉主题**：
 
 <p align="center">
   <img src="gallery.en.png" alt="圣诞夜主题 · 凤凰主题 · World Cup 2026 主题 · 手绘笔记主题" />
 </p>
 
 <details>
-<summary>查看其余 21 款主题</summary>
+<summary>查看其余 22 款主题</summary>
 
 <p align="center">
   <img src="classic.en.png" width="24%" align="top" alt="Classic 主题" />
@@ -203,6 +203,7 @@ uvx usage-cli
   <img src="firefly_forest.en.png" width="24%" align="top" alt="萤火森林主题" />
   <img src="sun_moon_lake.en.png" width="24%" align="top" alt="日月潭主题" />
   <img src="sky_lanterns.en.png" width="24%" align="top" alt="平溪天灯主题" />
+  <img src="shoji.en.png" width="24%" align="top" alt="和室纸门主题" />
 </p>
 
 </details>
@@ -230,7 +231,7 @@ uvx usage-cli
 
 ## Windows 支持
 
-Windows 原生支持完整核心功能：提供与 macOS 相同的 25 款主题的系统托盘 UI、Claude Code 状态栏 hook 以及 Codex 记录解析均可原生运行。系统托盘 UI 需要 Microsoft Edge WebView2 Runtime；Windows 10 和 11 通常已经内置。
+Windows 原生支持完整核心功能：提供与 macOS 相同的 26 款主题的系统托盘 UI、Claude Code 状态栏 hook 以及 Codex 记录解析均可原生运行。系统托盘 UI 需要 Microsoft Edge WebView2 Runtime；Windows 10 和 11 通常已经内置。
 
 <details>
 <summary>托盘图标、任务栏标签及其他差异</summary>
@@ -265,7 +266,7 @@ Windows 原生支持完整核心功能：提供与 macOS 相同的 25 款主题�
 - **Claude 桌面版：** 无需 Claude Code CLI 或状态栏，保持 Claude 桌面版打开，`usage` 即可读取其本地 plan-usage 历史记录。不需要 Cookie、登录令牌或 API 调用。重置时间仅在其本地缓存确认时才会显示；绝不推测时间。
 - **Antigravity** 仅在你使用时才需要联网。配额先用 `agy -p /usage` 查询，这个命令不调用模型。CLI 不可用或查不到时，usage 会查询正在运行的 Antigravity 桌面应用，只连接这台电脑的 `127.0.0.1`。如果仍查不到，usage 才用 CLI 登录时保存的 OAuth 凭据连接 Google 官方配额接口。根据 CLI 版本，凭据来自 macOS 钥匙串、Windows 凭据管理器或本地 token 文件。`usage` 绝不写回该凭据，任何刷新后的 access token 也仅保留在内存中；该调用本身仅读取配额元数据。
 - **Muse 额度：** Muse 本地没有额度文件。`usage` 会先执行不调用模型的 `muse usage --json`（Muse 1.4.13 起支持），将返回额度存到 `~/.usage/muse_quota.json`；读不到才退回在空文件夹使用 Muse 自己的登录执行 `muse exec`（带 `--no-session-log`），这会连接 Muse 发送一次小模型调用，消耗少量 Muse 额度。安装 Muse 且有对话时会获取第一份快照。快照超过 5 分钟后，最多每 5 分钟重新运行一次 `muse usage --json`；只有快照超过 30 分钟、又有更新的 Muse 对话，才可能退回 `muse exec`。`muse exec` 失败后至少等 30 分钟，还要有新的 Muse 用量才重试。`muse usage --json` 报告账号没有订阅额度时，`usage` 会删除快照，额度卡随之消失。可在“隐藏区块”关闭 Muse 额度卡。
-- **Codex 额度与额度重置：** 装有 Codex CLI 时，`usage` 最多每 30 分钟（或你点击“立即更新”时）启动一次 `codex app-server`，向它查询你当前的额度和额度重置（`account/rateLimits/read`），由它从你的 Codex 账号读取。这份额度包含你在其他电脑和网页上的用量。不调用模型、不消耗额度。结果保存在 `~/.usage/codex_reset_credits.json`。
+- **Codex 额度与额度重置：** 装有 Codex CLI 时，`usage` 最多每 30 分钟（或你点击“立即更新”、打开报告时）启动一次 `codex app-server`，向它查询你当前的额度和额度重置（`account/rateLimits/read`），由它从你的 Codex 账号读取。这份额度包含你在其他电脑和网页上的用量。不调用模型、不消耗额度。结果保存在 `~/.usage/codex_reset_credits.json`。
 - **其他后台网络活动：** 用于标记故障的 Claude 与 Codex 公开状态页、用于估算费用的公开模型价格表（离线时使用内置价格），以及偶尔在 GitHub 检查新版本。
 - **新手模式**仅在你开启时才会联网：通过你自己的 Claude Code 登录将 Claude Code 最新一条回答发送给 Claude Haiku 挑术语。为了选出本轮重点，Haiku 也会收到本轮改动的代码片段（最多 4,000 字符），以及 Claude 本轮运行的非只读命令（最多 1,500 字符）。Claude 修改文件或运行这类命令时，还会发送你本轮的要求（最多 6,000 字符）。命令失败时，会发送一行错误信息（最多 200 字符），每轮最多两条。你的术语、重点记录和 Haiku 用量保存在 `~/.usage/glossary.json`。
 - **长期记录**：Claude Code 默认会删除 30 天前的对话记录。app 运行时，`usage` 每 6 小时把每日总量存入 `~/.usage/usage_snapshot.json` 和 `~/.usage/year_ledger.json`，报表才能看到更早的日子。这些文件只存在本机。换电脑时，记得把整个 `~/.usage/` 文件夹一起搬过去。

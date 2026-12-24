@@ -6,21 +6,23 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 import json
 from pathlib import Path
 import re
 import sqlite3
-from typing import Any, TypedDict
+from typing import Any, NotRequired, TypedDict
 
 from adapters import rate_limits
 from adapters.types import UsageEntry
+from analyzer import session_titles
 from loaders import agy_loader, agy_quota_probe, codex_loader, muse_quota_probe
 from loaders.codex_session_logs import open_session_log, preferred_session_logs, session_log_paths
 from loaders.jsonl_limits import read_bounded_jsonl_line
 from loaders.claude_paths import claude_config_dirs
-from usage_common.project_resolver import resolve_project_name
+from usage_common.project_resolver import resolve_conversation_project
 
 _DISPATCH = {
     "codex": re.compile(r"(^|[;&|(\s])codex exec"),
@@ -28,19 +30,6 @@ _DISPATCH = {
 }
 _UUID = re.compile(r"\b[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\b")
 _CWD = re.compile(rb'"Cwd":"((?:[^"\\]|\\.)*)"')
-# Turns Claude Code writes as user messages that are not the user's request; mirrors the
-# prefixes `usage_hooks/usage_session_resume.py` skips (hooks cannot be imported here).
-_NON_REQUEST_PREFIXES = (
-    "<task-notification>",
-    "<bash-input>",
-    "<bash-stdout>",
-    "<bash-stderr>",
-    "<local-command-stdout>",
-    "<local-command-stderr>",
-    "<local-command-caveat>",
-    "<command-name>",
-    "<command-message>",
-)
 _file_cache: dict[tuple[Path, int, float], list[Dispatch]] = {}
 _codex_cache: dict[Path, tuple[tuple[int, float], Candidate | None]] = {}
 
@@ -89,51 +78,33 @@ class LedgerData(TypedDict):
     unowned_codex: int
     unowned_agy: int
     used_pct: dict[str, float]
+    owners: NotRequired[dict[tuple[str, str], str]]
+    owner_titles: NotRequired[dict[str, str]]
 
 
-class LedgerBlock(TypedDict):
-    quota: str
-    used_pct: float | None
-    conversations: list[tuple[LedgerRow, float]]
-    more_count: int
-    more_pct: float
-    other_pct: float | None
-    all_reset: bool
+# Antigravity's quota groups arrive as shouty names that wrap the cell onto four lines.
+AGY_GROUP_SHORT = {
+    "GEMINI MODELS": "Gemini",
+    "CLAUDE AND GPT MODELS": "Antigravity Claude/GPT",
+    "GEMINI 4 ARGON": "Argon",
+}
 
 
-def ledger_blocks(rows: list[LedgerRow], used_pct: dict[str, float]) -> list[LedgerBlock]:
-    """Select each quota's top five from every owned conversation."""
-    shares: dict[str, list[tuple[LedgerRow, float]]] = defaultdict(list)
-    for row in rows:
-        if row["codex_pct"] is not None and row["codex_pct"] > 0:
-            shares["codex"].append((row, row["codex_pct"]))
-        for group, value in row["agy_groups"].items():
-            if value > 0:
-                shares[f"antigravity:{group}"].append((row, value))
-    if any(row["codex_reset"] for row in rows):
-        shares.setdefault("codex", [])
-    blocks: list[LedgerBlock] = []
-    for quota, conversations in shares.items():
-        conversations.sort(key=lambda item: item[1], reverse=True)
-        total = sum(value for _, value in conversations)
-        used = used_pct.get(quota)
-        other = max(0.0, used - total) if used is not None else None
-        blocks.append(
-            {
-                "quota": quota,
-                "used_pct": used,
-                "conversations": conversations[:5],
-                "more_count": len(conversations[5:]),
-                "more_pct": sum(value for _, value in conversations[5:]),
-                "other_pct": other if other is not None and other >= 0.5 else None,
-                "all_reset": quota == "codex" and not conversations,
-            }
-        )
-    blocks.sort(
-        key=lambda block: sum(value for _, value in block["conversations"]) + block["more_pct"],
-        reverse=True,
-    )
-    return blocks
+_TITLED = 15
+
+
+def quota_label(group: str) -> str | None:
+    """Return the short display name for a weekly quota key, or None if skipped."""
+    if group == "claude-code":
+        return "Claude"
+    if group == "codex":
+        return "Codex"
+    if group == "muse":
+        return "Muse"
+    if group.startswith("antigravity:"):
+        name = group.removeprefix("antigravity:")
+        return AGY_GROUP_SHORT.get(name, name)
+    return None
 
 
 def _timestamp(value: object) -> datetime | None:
@@ -398,12 +369,10 @@ def estimate_pct(
 SessionGroup = tuple[str, str, str]
 
 
-def estimate_sessions(
-    entries: list[UsageEntry], windows: dict[str, QuotaWindow], now: datetime
-) -> tuple[dict[SessionGroup, float], set[SessionGroup]]:
-    totals: dict[str, int] = defaultdict(int)
-    sessions: dict[tuple[str, str, str], int] = defaultdict(int)
-    before_window: set[SessionGroup] = set()
+def weigh_entries(
+    entries: Iterable[UsageEntry], windows: dict[str, QuotaWindow], now: datetime
+) -> Iterator[tuple[UsageEntry, str, int, bool]]:
+    """Yield (entry, quota group, tokens that count, whether it is in the current window)."""
     for entry in entries:
         group = entry.agent_id
         if entry.agent_id == "antigravity":
@@ -434,8 +403,18 @@ def estimate_sessions(
         tokens = entry.input_tokens + entry.output_tokens + entry.cache_creation_tokens
         if window is None or entry.timestamp > now or tokens <= 0:
             continue
+        yield entry, group, tokens, entry.timestamp >= window.resets_at - window.length
+
+
+def estimate_sessions(
+    entries: list[UsageEntry], windows: dict[str, QuotaWindow], now: datetime
+) -> tuple[dict[SessionGroup, float], set[SessionGroup]]:
+    totals: dict[str, int] = defaultdict(int)
+    sessions: dict[tuple[str, str, str], int] = defaultdict(int)
+    before_window: set[SessionGroup] = set()
+    for entry, group, tokens, current in weigh_entries(entries, windows, now):
         key = (entry.agent_id, entry.session_id, group)
-        if entry.timestamp < window.resets_at - window.length:
+        if not current:
             before_window.add(key)
             continue
         totals[group] += tokens
@@ -446,39 +425,6 @@ def estimate_sessions(
         if value is not None:
             estimates[(agent_id, session_id, group)] = value
     return estimates, before_window - sessions.keys()
-
-
-def _session_title(path: Path) -> str:
-    """Return Claude Code's own ai-title, falling back to the first user text."""
-    title = first_text = ""
-    try:
-        with path.open(encoding="utf-8", errors="replace") as stream:
-            for line in stream:
-                if '"ai-title"' not in line and (first_text or '"user"' not in line):
-                    continue
-                try:
-                    item = _dict(json.loads(line))
-                except json.JSONDecodeError:
-                    continue
-                if item.get("type") == "ai-title" and isinstance(item.get("aiTitle"), str):
-                    title = item["aiTitle"].strip()
-                elif (
-                    item.get("type") == "user" and not first_text and item.get("isMeta") is not True
-                ):
-                    content = _dict(item.get("message")).get("content")
-                    blocks = [{"text": content}] if isinstance(content, str) else content
-                    for block in blocks if isinstance(blocks, list) else []:
-                        text = _dict(block).get("text")
-                        if (
-                            isinstance(text, str)
-                            and text.strip()
-                            and not text.strip().startswith(_NON_REQUEST_PREFIXES)
-                        ):
-                            first_text = text.strip()[:40]
-                            break
-    except OSError:
-        return ""
-    return title or first_text
 
 
 def build_ledger(
@@ -497,6 +443,8 @@ def build_ledger(
         "unowned_codex": 0,
         "unowned_agy": 0,
         "used_pct": used_pct or {},
+        "owners": {},
+        "owner_titles": {},
     }
     if not dispatches:
         return empty
@@ -516,6 +464,12 @@ def build_ledger(
             owned[owner][candidate.agent_id].add(candidate.session_id)
     if not owned:
         return empty
+    owners: dict[tuple[str, str], str] = {}
+    for owner, children in owned.items():
+        for agent_id, child_ids in children.items():
+            for child in child_ids:
+                owners[(agent_id, child)] = owner
+    empty["owners"] = owners
     path_by_session = {path.stem: path for path in paths}
     by_owner: dict[str, list[Dispatch]] = defaultdict(list)
     for dispatch in dispatches:
@@ -544,12 +498,15 @@ def build_ledger(
             or session in children.get(agent, set())
         }
         first = min(origin, key=lambda item: item.timestamp)
+        owner_path = path_by_session[owner]
         rows.append(
             (
                 owner,
                 {
                     "date": first.timestamp.astimezone().strftime("%Y-%m-%d"),
-                    "project": resolve_project_name(first.cwd),
+                    "project": resolve_conversation_project(
+                        first.cwd, owner_path, owner_path.parent.parent
+                    ),
                     "title": "",
                     "dispatch_count": len(origin),
                     "claude_pct": claude_pct,
@@ -564,12 +521,11 @@ def build_ledger(
         )
     rows.sort(key=lambda item: item[1]["total_pct"], reverse=True)
     empty["rows"] = [row for _, row in rows]
-    displayed = {
-        id(row)
-        for block in ledger_blocks(empty["rows"], empty["used_pct"])
-        for row, _ in block["conversations"]
-    }
-    for owner, row in rows:
-        if id(row) in displayed:
-            row["title"] = _session_title(path_by_session[owner])
+    owner_titles: dict[str, str] = {}
+    # Reading a title scans the whole log, so only do it for conversations the report can list.
+    for owner, row in rows[:_TITLED]:
+        row["title"] = session_titles.session_title(path_by_session[owner])
+        if row["title"]:
+            owner_titles[owner] = row["title"]
+    empty["owner_titles"] = owner_titles
     return empty

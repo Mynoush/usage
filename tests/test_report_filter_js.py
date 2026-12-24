@@ -4,10 +4,14 @@ import json
 import re
 import shutil
 import subprocess
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
+from typing import Any, cast
 
 import pytest
 
+from adapters.types import UsageEntry
+from analyzer.reporter import ReportData
 from ui.report_daily_chart import REPORT_DAILY_CHART_JS
 from ui.report_filter import REPORT_FILTER_JS
 from ui.report_scripts import REPORT_JS_TEMPLATE
@@ -52,8 +56,14 @@ class Element {
   }
   append(...nodes) {
     nodes.forEach((node) => {
-      node.parentNode = this;
-      this.children.push(node);
+      if (typeof node === 'string') {
+        const textNode = new Element('#text', '', node);
+        textNode.parentNode = this;
+        this.children.push(textNode);
+      } else {
+        node.parentNode = this;
+        this.children.push(node);
+      }
     });
   }
   replaceChildren(...nodes) {
@@ -87,6 +97,9 @@ class Element {
     this.attributes[name] = String(value);
     if (name === 'class') this.className = String(value);
   }
+  removeAttribute(name) {
+    delete this.attributes[name];
+  }
   getAttribute(name) { return this.attributes[name] ?? null; }
   addEventListener(type, callback) { this.listeners[type] = callback; }
   fire(type, key = '') {
@@ -96,7 +109,9 @@ class Element {
   }
   matches(selector) {
     if (/^[a-z]+$/.test(selector)) return this.tagName === selector;
-    if (/^\.[\w-]+$/.test(selector)) return this.classList.contains(selector.slice(1));
+    if (/^(?:\.[\w-]+)+$/.test(selector)) {
+      return selector.slice(1).split('.').every((name) => this.classList.contains(name));
+    }
     if (selector === '[data-range]') return this.dataset.range !== undefined;
     if (selector === '[data-date-from]') return this.dataset.dateFrom !== undefined;
     if (selector === '[data-date-to]') return this.dataset.dateTo !== undefined;
@@ -227,11 +242,20 @@ function makeEnvironment(
       }
     });
   toolsSection.append(new Element('p', 'report-pricing'));
+  const narrativeNode = new Element('p', 'narrative');
+  const cardsSection = new Element('section', 'cards');
   const cards = {};
-  ['tokens', 'cost', 'sessions', 'messages', 'active', 'peak'].forEach((key) => {
+  ['tokens', 'cost', 'active'].forEach((key) => {
     const card = new Element('div', 'card');
     card.dataset.card = key;
-    card.append(new Element('b'), new Element('i'));
+    card.append(new Element('span'), new Element('b'), new Element('i'));
+    cards[key] = card;
+    cardsSection.append(card);
+  });
+  ['sessions', 'messages'].forEach((key) => {
+    const card = new Element('div', 'card');
+    card.dataset.card = key;
+    card.append(new Element('span'), new Element('b'), new Element('i'));
     cards[key] = card;
   });
   const period = new Element('span');
@@ -263,12 +287,31 @@ function makeEnvironment(
     expand: 'Expand',
     chartOther: 'Other',
     cost: 'Cost',
-    costUnpriced: '{tokens} tokens have no public pricing',
+    costUnpriced: '{pct}% of usage has no price',
     missingUsageTitle: 'Missing usage',
     missingUsageBody: '{days} days missing: {ranges}',
     sourceSeparator: ', ',
     kpiActiveValue: '{active} / {total} days',
-    kpiActiveHint: 'A day counts if any tool records usage',
+    kpiEveryDay: 'Used every day',
+    kpiIdleDays: 'Days without use: {days}',
+    kpiAverage: '{value} a day on average',
+    kpiUsual: 'usual day: about {value}',
+    kpiSameAsPrev: 'about the same as the previous period',
+    kpiTokens: 'Burned Tokens',
+    kpiCost: 'API equivalent',
+    kpiActive: 'Active Days',
+    narrative: 'Your biggest project was {project}, at {pct}% of usage.',
+    narrativeNone: 'No usage in this period.',
+    narrativeDayOver: '{day} is {ratio}× a usual day. Biggest project: {project}.',
+    narrativeDayNear: '{day} is about a usual day. Biggest project: {project}.',
+    narrativeDayUnder: '{day} is {pct}% of a usual day. Biggest project: {project}.',
+    narrativeDayPlain: '{day}, your biggest project is {project}.',
+    dayToday: 'Today so far',
+    dayDate: '{date}',
+    title_trend_context: 'Compared with the previous 14 days',
+    sub_trend_context: 'Faded bars are the previous 14 days',
+    sub_trend_context_avg: 'Faded bars are the previous 14 days; the dashed line is their average',
+    sub_trend_daily: 'Daily token usage',
     emptyModels: 'No models',
     emptyProjects: 'No projects',
     projectSection: 'Projects',
@@ -285,10 +328,11 @@ function makeEnvironment(
     duration: 'Duration',
     emptyDaily: 'No daily usage in this period',
     emptySessions: 'No sessions to list in this period',
+    conversation: 'Conversation',
+    sessionDispatched: 'dispatched',
     model: 'Model',
     project: 'Project',
     rank: 'Rank',
-    startTime: 'Start time',
     trendCompareDown: 'Usage in the week of {week} was down {pct}% from the previous week.',
     trendPartialWeek: 'only {days} days',
     trendIncompleteWeek: 'Incomplete week',
@@ -317,6 +361,8 @@ function makeEnvironment(
       if (selector === '.tools-section') return toolsSection;
       if (selector === '.tools-section .tools') return tools;
       if (selector === '[data-report-period]') return period;
+      if (selector === '.narrative') return narrativeNode;
+      if (selector === '.cards') return cardsSection;
       if (selector === '.trend-section') return trendSection;
       if (selector === '.composition-section') return compositionSection;
       if (selector === '.pricing-section') return pricingSection;
@@ -324,10 +370,17 @@ function makeEnvironment(
       if (selector === '.session-section') return sessionSection;
       if (selector === '[data-date-filter]') return withDateFilter ? dateFilter : null;
       const cardMatch = /^\.card\[data-card="([^"]+)"\]$/.exec(selector);
-      if (cardMatch) return cards[cardMatch[1]] || null;
+      if (cardMatch) {
+        return cardsSection.children.find((node) => node.dataset.card === cardMatch[1])
+          || cards[cardMatch[1]]
+          || null;
+      }
       return null;
     },
     querySelectorAll(selector) {
+      if (selector === '.cards .card[data-card], .card[data-card]') {
+        return cardsSection.children.filter((node) => node.dataset.card !== undefined);
+      }
       if (selector === '.tools-section .tool-row.model-group[data-agent-id]') {
         return groupList.children.filter((row) => row.classList.contains('model-group'));
       }
@@ -345,12 +398,14 @@ function makeEnvironment(
       return [];
     },
     createElement(tagName) { return new Element(tagName); },
+    createTextNode(text) { return new Element('#text', '', String(text)); },
     createElementNS(_namespace, tagName) { return new Element(tagName); },
     body: {dataset: {}},
   };
   return {
     groups, groupChildren, groupList, projectHead, projectList, projectRows,
-    tools, cards, period, dateFilter, fromInput, toInput,
+    tools, cards, cardsSection, narrativeNode,
+    period, dateFilter, fromInput, toInput,
     shortcutButtons, storageData, trendSection, compositionSection, pricingSection,
     appendix, sessionSection, toolsSection, projectSection,
   };
@@ -552,11 +607,11 @@ for (const groupIndex of [1, 2, 3]) {
 rangeEnv.groups[0].fire('click');
 window.usageReportFilter.applyBounds(rangeSummary.bounds);
 assert.equal(rangeEnv.cards.tokens.querySelector('b').textContent, '≈ 50');
-assert.equal(rangeEnv.cards.tokens.querySelector('i').textContent.split('\n')[0], '50');
+assert.equal(rangeEnv.cards.tokens.querySelector('b').getAttribute('title'), '50');
 assert.equal(rangeEnv.cards.cost.querySelector('b').textContent, '$5.00');
 assert.equal(
   rangeEnv.cards.active.querySelector('i').textContent,
-  'A day counts if any tool records usage'
+  'Used every day'
 );
 const sumVisible = (rows, className) => rows
   .map((row) => row.querySelector(className).textContent)
@@ -647,24 +702,14 @@ function applyFilter(from, to) {
 
 function trendRows() {
   const trend = filterEnv.trendSection.querySelector('.trend');
-  return trend.querySelectorAll('.weekly-column');
+  return trend ? trend.querySelectorAll('.weekly-column') : [];
 }
 
-// Cross-year ISO week 2025-12-29..2026-01-04 is 2026-W1; tokens 100, cost $1.
+// Cross-year ISO week 2025-12-29..2026-01-04 is 2026-W1 (< 2 complete weeks -> hidden).
 const crossYear = applyFilter('2025-12-29', '2026-01-04');
 assert.equal(crossYear.tokens, 100);
 assert.equal(crossYear.cost, 1);
-const crossRows = trendRows();
-assert.equal(crossRows.length, 1);
-assert.equal(crossRows[0].querySelector('.week').textContent, '12/29–01/04');
-assert.equal(crossRows[0].querySelector('em').textContent, '100');
-assert.equal(crossRows[0].getAttribute('title'),
-  '2025-12-29 – 2026-01-04 · 100 · $1.00');
-assert.equal(crossRows[0].querySelector('.delta').textContent, '');
-assert.equal(
-  filterEnv.trendSection.querySelector('.trend-summary').textContent,
-  '→ Fewer than two complete weeks to compare.'
-);
+assert.equal(trendRows().length, 0);
 const crossLists = filterEnv.compositionSection.querySelectorAll('.rank-list');
 assert.equal(filterEnv.compositionSection.hidden, false);
 assert.equal(filterEnv.appendix.getAttribute('open'), null);
@@ -686,14 +731,17 @@ assert.deepEqual(
 const crossSessionRows = filterEnv.sessionSection.querySelectorAll('tr').slice(1);
 assert.equal(crossSessionRows.length, 1);
 assert.equal(crossSessionRows[0].children[0].textContent, '#1');
-assert.equal(crossSessionRows[0].children[1].textContent, '2025-12-29 11:00');
-assert.equal(crossSessionRows[0].children[2].className, 'name');
-assert.equal(crossSessionRows[0].children[2].textContent, 'secret-client');
-assert.equal(crossSessionRows[0].children[3].className, '');
-assert.equal(crossSessionRows[0].children[3].textContent, 'claude-test');
-assert.equal(crossSessionRows[0].children[4].textContent, '30m');
-assert.equal(crossSessionRows[0].children[5].textContent, '100');
-assert.equal(crossSessionRows[0].children[6].textContent, '$1.25');
+assert.equal(crossSessionRows[0].children[1].className, 'session-main');
+assert.equal(
+  crossSessionRows[0].children[1].querySelector('.session-title').querySelector('.name').textContent,
+  'secret-client'
+);
+assert.equal(
+  crossSessionRows[0].children[1].querySelector('.session-meta').textContent,
+  'claude-test · 2025-12-29 11:00 · 30m'
+);
+assert.equal(crossSessionRows[0].children[2].textContent, '100');
+assert.equal(crossSessionRows[0].children[3].textContent, '$1.25');
 const maskedCsv = window.usageReportFilter.buildCsv(true);
 assert.equal(maskedCsv.includes('secret-client'), false);
 assert.equal(maskedCsv.includes('Project 1'), true);
@@ -704,60 +752,50 @@ assert.equal(
   'type,name,share_pct,tokens,cost_usd\r\nproject,secret-client,100.0,100,1.00\r\nmodel,claude-test,100.0,100,1.00\r\n'
 );
 
-// Empty range: no rows, hide composition, empty sessions, zero-token week, no NaN.
+// Empty range: no rows, hide composition, empty sessions, no weekly chart, no NaN.
 const emptyRange = applyFilter('2025-12-30', '2025-12-31');
 assert.deepEqual([emptyRange.tokens, emptyRange.cost], [0, 0]);
 assert.equal(filterEnv.compositionSection.hidden, true);
 assert.equal(filterEnv.appendix.getAttribute('open'), null);
 assert.equal(sectionBody(filterEnv.sessionSection)[0].className, 'empty');
-assert.equal(trendRows()[0].querySelector('em').textContent, '0');
+assert.equal(trendRows().length, 0);
 const emptyDump = JSON.stringify({
   summary: emptyRange,
   csv: window.usageReportFilter.buildCsv(false),
-  title: trendRows()[0].getAttribute('title'),
 });
 assert.equal(emptyDump.includes('NaN'), false);
 assert.equal(emptyDump.includes('Infinity'), false);
 
-// Single day with data.
+// Single day with data (no weekly chart).
 const oneDay = applyFilter('2026-01-05', '2026-01-05');
 assert.equal(oneDay.tokens, 400);
-assert.equal(trendRows().length, 1);
-assert.equal(trendRows()[0].querySelector('.week').textContent, '01/05–01/05 · only 1 days');
-assert.equal(trendRows()[0].querySelector('.delta').textContent, 'in progress');
+assert.equal(trendRows().length, 0);
 assert.equal(filterEnv.compositionSection.hidden, false);
 const oneDaySessions = filterEnv.sessionSection.querySelectorAll('tr').slice(1);
 assert.equal(oneDaySessions.length, 1);
-assert.equal(oneDaySessions[0].children[2].textContent, 'beta');
-assert.equal(oneDaySessions[0].children[3].className, '');
-assert.equal(oneDaySessions[0].children[4].textContent, '5m');
-
-// Full range: cost ranking (not tokens), in-progress last week, masked CSV still clean.
-applyFilter('2025-12-28', '2026-01-05');
-const fullRows = trendRows();
-assert.deepEqual(
-  fullRows.map((row) => row.querySelector('.week').textContent),
-  ['12/28–12/28 · only 1 days', '12/29–01/04', '01/05–01/05']
-);
-assert.deepEqual(
-  fullRows.map((row) => row.querySelector('em').textContent),
-  ['200', '100', '400']
-);
-assert.equal(fullRows[1].querySelector('.delta').textContent, '');
-assert.equal(fullRows[2].querySelector('.delta').textContent, 'in progress');
+assert.equal(oneDaySessions[0].children[1].className, 'session-main');
+assert.equal(oneDaySessions[0].children[1].querySelector('.session-title').textContent, 'beta');
 assert.equal(
-  filterEnv.trendSection.querySelector('.trend-summary').textContent,
-  '→ Fewer than two complete weeks to compare.'
+  oneDaySessions[0].children[1].querySelector('.session-meta').textContent,
+  'gpt-test · 2026-01-05 09:00 · 5m'
 );
+assert.equal(oneDaySessions[0].children[2].textContent, '400');
+assert.equal(oneDaySessions[0].children[3].textContent, '$9.00');
+
+// Full range (< 2 complete weeks -> weekly chart hidden), cost ranking, masked CSV still clean.
+applyFilter('2025-12-28', '2026-01-05');
+assert.equal(trendRows().length, 0);
 const ranked = filterEnv.sessionSection.querySelectorAll('tr').slice(1);
-assert.deepEqual(ranked.map((row) => row.children[5].textContent), ['400', '100', '50']);
-assert.deepEqual(ranked.map((row) => row.children[6].textContent), ['$9.00', '$1.25', '$8.00']);
-assert.equal(ranked[0].children[2].className, 'name');
-assert.equal(ranked[0].children[3].className, '');
+assert.deepEqual(ranked.map((row) => row.children[2].textContent), ['400', '100', '50']);
+assert.deepEqual(ranked.map((row) => row.children[3].textContent), ['$9.00', '$1.25', '$8.00']);
+assert.equal(ranked[0].children[1].className, 'session-main');
+assert.equal(
+  ranked[0].children[1].querySelector('.session-title').querySelector('.name').textContent,
+  'beta'
+);
 assert.equal(window.usageReportFilter.buildCsv(true).includes('secret-client'), false);
 assert.equal(window.usageReportFilter.buildCsv(true).includes('Project 1'), true);
 const fullDump = JSON.stringify({
-  weeks: fullRows.map((row) => row.getAttribute('title')),
   csv: window.usageReportFilter.buildCsv(false),
 });
 assert.equal(fullDump.includes('NaN'), false);
@@ -830,8 +868,13 @@ assert.equal(pricingModels.tagName, 'span');
 assert.equal(pricingModels.textContent, '未知');
 assert.equal(pricingModels.parentNode.className, 'name');
 chart = chartEnv.trendSection.querySelector('.daily-chart-wrap');
-assert.equal(chart.querySelector('.daily-peak-label').textContent, '03-02 · 30');
-assert.equal(chart.querySelectorAll('.daily-x-label').length, 1);
+assert.equal(chart.querySelector('.daily-peak-label').textContent, '30');
+assert.equal(chart.querySelectorAll('.daily-x-label').length, 2);
+assert.equal(chart.querySelectorAll('.daily-bar.is-context').length, 1);
+assert.deepEqual(
+  chart.querySelector('.daily-chart-legend').children.map((el) => el.textContent),
+  ['Grok30']
+);
 const manyProjects = {
   dates: ['2026-05-21'], agents: [{id: 'codex', name: 'Codex'}],
   models: [{name: 'test', cost_known: true}],
@@ -846,12 +889,15 @@ assert.equal(other.querySelector('.name').textContent, 'Other projects');
 assert.equal(other.querySelector('.pct').textContent, '16.7%');
 assert.equal(other.querySelector('.tokens').textContent, '20');
 assert.equal(other.querySelector('.cost').textContent, '$2.00');
-assert.equal(manyEnv.projectList.children.length, 11);
+assert.equal(manyEnv.projectList.querySelectorAll('.rank-line').length, 11);
 manyProjects.rows = manyProjects.rows.slice(0, 10);
 const exactEnv = run(makeEnvironment(manyProjects, {}, true));
 window.usageReportFilter.applyBounds({from: '2026-05-21', to: '2026-05-21'});
-assert.equal(exactEnv.projectList.children.length, 10);
-assert.equal(exactEnv.projectList.children.some((row) => row.dataset.projectOther), false);
+assert.equal(exactEnv.projectList.querySelectorAll('.rank-line').length, 10);
+assert.equal(
+  exactEnv.projectList.querySelectorAll('.rank-line').some((row) => row.dataset.projectOther),
+  false,
+);
 const monthDays = Array.from({length: 62}, (_, i) =>
   new Date(Date.UTC(2026, 0, 31 + i)).toISOString().slice(0, 10));
 const monthCube = {
@@ -862,7 +908,7 @@ const monthEnv = run(makeEnvironment(monthCube, {}, true, [], true));
 window.usageReportFilter.applyBounds({from: monthDays[0], to: monthDays.at(-1)});
 const monthChart = monthEnv.trendSection.querySelector('.daily-chart-wrap');
 assert.deepEqual(monthChart.querySelectorAll('.daily-x-label').map((el) => el.textContent),
-  ['01-31', '03-01', '04-02']);
+  ['01/31', '03/01', '04/02']);
 assert.deepEqual(monthChart.querySelectorAll('.daily-y-label').map((el) => el.textContent),
   ['1', '0']);
 monthCube.rows = monthCube.rows.map((row) => [...row.slice(0, 4), 0, 0, 0, 0, 0, 1]);
@@ -1037,7 +1083,10 @@ assert.equal(all.claudeMissingDays, 2);
 assert.equal(all.tokens, 1000);
 assert.equal(all.cost, 10);
 assert.equal(env.cards.active.querySelector('b').textContent, '6 / 6 days');
-assert.equal(env.cards.tokens.querySelector('i').textContent.includes('Claude Code'), false);
+assert.equal(
+  env.cards.tokens.querySelector('i')?.textContent.includes('Claude Code') || false,
+  false
+);
 assert.deepEqual(all.claudeMissingDates, ['2026-05-02', '2026-05-06']);
 assert.equal(
   env.appendix.querySelector('.missing-usage-section').querySelector('p').textContent,
@@ -1048,7 +1097,10 @@ assert.equal(onlyActivity.activeDays, 1);
 assert.equal(onlyActivity.claudeMissingDays, 1);
 assert.equal(onlyActivity.tokens, 0);
 assert.equal(onlyActivity.cost, 0);
-assert.equal(env.cards.tokens.querySelector('i').textContent.includes('Claude Code'), false);
+assert.equal(
+  env.cards.tokens.querySelector('i')?.textContent.includes('Claude Code') || false,
+  false
+);
 assert.equal(
   env.appendix.querySelector('.missing-usage-section').querySelector('p').textContent,
   '1 days missing: 2026-05-02'
@@ -1058,7 +1110,10 @@ for (const day of ['2026-05-01', '2026-05-03', '2026-05-04', '2026-05-05']) {
   assert.equal(covered.activeDays, 1);
   assert.equal(covered.claudeMissingDays, 0);
   assert.equal(env.appendix.querySelector('.missing-usage-section'), null);
-  assert.equal(env.cards.tokens.querySelector('i').textContent.includes('records deleted'), false);
+  assert.equal(
+    env.cards.tokens.querySelector('i')?.textContent.includes('records deleted') || false,
+    false
+  );
 }
 const zeroClaude = api.applyBounds({from: '2026-05-06', to: '2026-05-06'});
 assert.equal(zeroClaude.activeDays, 1);
@@ -1173,7 +1228,10 @@ for (let attempt = 0; attempt < 2; attempt++) {
     env.appendix.children.indexOf(section), env.appendix.children.indexOf(env.pricingSection) + 1
   );
   assert.equal(env.appendix.querySelectorAll('.missing-usage-section').length, 1);
-  assert.equal(env.cards.tokens.querySelector('i').textContent.includes('Claude Code'), false);
+  assert.equal(
+    env.cards.tokens.querySelector('i')?.textContent.includes('Claude Code') || false,
+    false
+  );
   assert.equal(all.tokens, 0);
   assert.equal(all.cost, 0);
   assert.equal(api.applyBounds({from: '2027-02-03', to: '2027-02-03'}).claudeMissingDays, 0);
@@ -1211,7 +1269,7 @@ const api = window.usageReportFilter;
 const partial = api.applyBounds({from: '2026-10-08', to: '2026-10-14'});
 assert.equal(partial.previousTokens, 100);
 assert.equal(partial.hasPrevious, false);
-const tokenHint = () => env.cards.tokens.querySelector('i').textContent;
+const tokenHint = () => env.cards.tokens.querySelector('i')?.textContent || '';
 assert.equal(tokenHint().includes(shareConfig.vsPrevious), false);
 const complete = api.applyBounds({from: '2026-10-14', to: '2026-10-20'});
 assert.equal(complete.hasPrevious, true);
@@ -1271,6 +1329,7 @@ function documentElement(body) {
   return {
     cloneNode: () => documentElement({dataset: {...body.dataset}}),
     querySelector: (selector) => selector === 'body' ? body : null,
+    querySelectorAll: () => [],
     get outerHTML() {
       const attrs = Object.entries(body.dataset).map(([key, value]) =>
         `data-${key.replace(/[A-Z]/g, letter => '-' + letter.toLowerCase())}="${value}"`
@@ -1281,6 +1340,7 @@ function documentElement(body) {
 }
 document.documentElement = documentElement(document.body);
 const reportRoot = new Element('div');
+const shareDialog = null;
 function closeShareModal() {}
 function stopSnakeAndRestore() {}
 let download;
@@ -1459,7 +1519,7 @@ def test_bounded_period_preserves_python_comparison_across_languages_and_resets_
         "_load_year_data_cached",
         lambda *_args, **_kwargs: {"contribution": {}, "wrapped": {}},
     )
-    monkeypatch.setattr(reporter, "_load_persona_for_period", lambda *_args: None)
+    monkeypatch.setattr(reporter, "_load_persona_for_period", lambda *_args: (None, {}))
     monkeypatch.setattr(reporter, "is_model_priced", lambda *_args: True)
     monkeypatch.setattr(usage_snapshot, "record_entries", lambda *_args, **_kwargs: {})
     monkeypatch.setattr(
@@ -1500,7 +1560,9 @@ assert.equal(initial.tokens, 200);
 assert.equal(initial.hasPrevious, true);
 assert.equal(initial.previousTokens, 100);
 assert.equal(initial.previousCost, 1.0);
-const expectedTokensSub = `200\\n↑100% ${{shareConfig.vsPrevious}}`;
+const expectedTokensSub = `↑100% ${{shareConfig.vsPrevious}}\\n`
+  + shareConfig.kpiAverage.replace('{{value}}', '29');
+assert.equal(env.cards.tokens.querySelector('b').getAttribute('title'), '200');
 assert.equal(env.cards.tokens.querySelector('i').textContent, expectedTokensSub);
 assert.equal(env.cards.cost.querySelector('i').textContent, `↑100% ${{shareConfig.vsPrevious}}`);
 assert.equal(shareConfig.vsPrevious, {json.dumps(expected_vs_prev)});
@@ -1510,6 +1572,7 @@ function documentElement(body) {{
   return {{
     cloneNode: () => documentElement({{dataset: {{...body.dataset}}}}),
     querySelector: (selector) => selector === 'body' ? body : null,
+    querySelectorAll: () => [],
     get outerHTML() {{
       const attrs = Object.entries(body.dataset).map(([key, value]) =>
         `data-${{key.replace(/[A-Z]/g, letter => '-' + letter.toLowerCase())}}="${{value}}"`
@@ -1520,6 +1583,7 @@ function documentElement(body) {{
 }}
 document.documentElement = documentElement(document.body);
 const reportRoot = new Element('div');
+const shareDialog = null;
 function closeShareModal() {{}}
 function stopSnakeAndRestore() {{}}
 let download;
@@ -1574,7 +1638,8 @@ function downloadBlob(blob, filename) {{ download = {{blob, filename}}; }}
   Object.assign(shareConfig, {config});
   run(freshEnv);
   freshEnv.shortcutButtons.find((button) => button.dataset.range === 'today').fire('click');
-  assert.equal(freshEnv.cards.tokens.querySelector('i').textContent, '150');
+  assert.equal(freshEnv.cards.tokens.querySelector('b').getAttribute('title'), '150');
+  assert.equal(freshEnv.cards.tokens.querySelector('i'), null);
   assert.equal(freshEnv.cards.cost.querySelector('i'), null);
 
   // Single-day bounded cube must not leak the 7-day comparison onto 'today'.
@@ -1587,10 +1652,10 @@ function downloadBlob(blob, filename) {{ download = {{blob, filename}}; }}
   run(singleEnv);
   assert.equal(
     singleEnv.cards.tokens.querySelector('i').textContent,
-    `150\\n↑50% ${{shareConfig.vsPrevious}}`,
+    `↑50% ${{shareConfig.vsPrevious}}\\n${{shareConfig.kpiAverage.replace('{{value}}', '150')}}`,
   );
   singleEnv.shortcutButtons.find((button) => button.dataset.range === 'today').fire('click');
-  assert.equal(singleEnv.cards.tokens.querySelector('i').textContent, '150');
+  assert.equal(singleEnv.cards.tokens.querySelector('i'), null);
 }})().catch((err) => {{ console.error(err); process.exit(1); }});
 """
     path = tmp_path / f"bounded-comparison-{language}.cjs"
@@ -1633,13 +1698,15 @@ def test_weekly_trend_threshold_and_half_away_rounding_match_python_and_js(
 
     cube = {
         "today": "2026-01-11",
-        "dates": ["2025-12-29", "2026-01-05", "2026-01-11"],
+        "dates": ["2025-10-27", "2025-12-29", "2026-01-05", "2026-01-11"],
         "agents": [{"id": "codex", "name": "Codex"}],
         "models": [{"name": "gpt", "cost_known": True}],
         "projects": ["studio"],
         "rows": [
-            [0, 0, 0, 0, previous, 0, 0, 0, 1.0, 1],
-            [1, 0, 0, 0, current, 0, 0, 0, 1.0, 1],
+            # Older usage makes the range long enough for the weekly chart.
+            [0, 0, 0, 0, 1, 0, 0, 0, 1.0, 1],
+            [1, 0, 0, 0, previous, 0, 0, 0, 1.0, 1],
+            [2, 0, 0, 0, current, 0, 0, 0, 1.0, 1],
         ],
     }
     config = json.loads(html_report._share_config_json("en", interactive=True))
@@ -1649,7 +1716,7 @@ def test_weekly_trend_threshold_and_half_away_rounding_match_python_and_js(
     )
     script += f"\nconst env = makeEnvironment({json.dumps(cube)}, {{}}, false, [], true);\n"
     script += f"Object.assign(shareConfig, {json.dumps(config)});\nrun(env);\n"
-    script += "window.usageReportFilter.applyBounds({from: '2025-12-29', to: '2026-01-11'});\n"
+    script += "window.usageReportFilter.applyBounds({from: '2025-10-27', to: '2026-01-11'});\n"
     script += f"""
 const cols = env.trendSection.querySelector('.trend').querySelectorAll('.weekly-column');
 const lastDelta = cols[cols.length - 1].querySelector('.delta');
@@ -1672,16 +1739,27 @@ def test_previous_period_change_rounds_the_same_in_python_and_js() -> None:
         re.findall(r"  function (?:deltaText|roundHalfAway)\(.*?\n  }\n", REPORT_FILTER_JS, re.S)
     )
     script = (
-        f"const shareConfig = {{vsPrevious: 'vs'}};\n{functions}"
+        f"const shareConfig = {{vsPrevious: 'vs', kpiSameAsPrev: 'same'}};\n{functions}"
         f"console.log(JSON.stringify({json.dumps(pairs)}.map(([a, b]) => deltaText(a, b, true))));"
     )
     result = subprocess.run(
         [NODE or "node", "-e", script], check=True, capture_output=True, encoding="utf-8"
     )
 
-    expected = ["↓6% vs", "↑6% vs", "↓7% vs", "↑7% vs", "↓1% vs", "↑1% vs", "↑0% vs"]
-    assert [html_report._delta_sub(a, b, "vs") for a, b in pairs] == expected
-    assert json.loads(result.stdout) == expected
+    expected = [
+        "↓6% vs",
+        "↑6% vs",
+        "↓7% vs",
+        "↑7% vs",
+        "↓1% vs",
+        "↑1% vs",
+        html_report._t("en", "kpi_same_as_prev"),
+    ]
+    assert [html_report._delta_sub(a, b, "en") for a, b in pairs] == [
+        *[e.replace(" vs", " vs previous period") for e in expected[:-1]],
+        expected[-1],
+    ]
+    assert json.loads(result.stdout) == [*expected[:-1], "same"]
 
 
 @pytest.mark.skipif(NODE is None, reason="Node.js is unavailable")
@@ -1810,3 +1888,925 @@ assert.equal(all.fromInput.value, '2026-12-18');
     path = tmp_path / "first-day.cjs"
     path.write_text(script, encoding="utf-8")
     subprocess.run([NODE or "node", str(path)], check=True, capture_output=True, text=True)
+
+
+@pytest.mark.skipif(NODE is None, reason="Node.js is unavailable")
+@pytest.mark.parametrize("lang", ["zh-TW", "en", "zh-CN", "ja", "ko"])
+def test_session_table_matches_python_verbatim_across_languages(tmp_path: Path, lang: str) -> None:
+    import re
+
+    from ui import html_report
+
+    cube: dict[str, Any] = {
+        "dates": ["2026-12-20", "2026-12-22"],
+        "agents": [
+            {"id": "claude-code", "name": "Claude Code"},
+            {"id": "codex", "name": "Codex"},
+        ],
+        "models": [
+            {"name": "gpt-5-codex", "cost_known": True},
+            {"name": "claude-sonnet-4", "cost_known": True},
+        ],
+        "projects": ["proj-a", "proj-b"],
+        "rows": [
+            [0, 0, 1, 0, 100, 50, 0, 0, 1.0, 1],
+            [1, 1, 0, 1, 300, 100, 0, 0, 2.0, 1],
+        ],
+    }
+    session_rows: list[dict[str, Any]] = [
+        {
+            "date_idx": 1,
+            "project_idx": 0,
+            "model_idx": 0,
+            "start_time": "2026-12-22 10:29",
+            "duration_min": 266.0,
+            "tokens": 5000,
+            "cost": 3.25,
+            "title": 'Fix <table> & "quotes"',
+            "dispatched": True,
+        },
+        {
+            "date_idx": 1,
+            "project_idx": 1,
+            "model_idx": 1,
+            "start_time": "2026-12-22 08:00",
+            "duration_min": 45.0,
+            "tokens": 2000,
+            "cost": 1.1,
+        },
+        {
+            "date_idx": 0,
+            "project_idx": 0,
+            "model_idx": 1,
+            "start_time": "2026-12-20 09:00",
+            "duration_min": 15.0,
+            "tokens": 1000,
+            "cost": 0.5,
+            "title": "Earlier row",
+        },
+    ]
+    top_sessions = [
+        {
+            "start_time": row["start_time"],
+            "project": cube["projects"][row["project_idx"]],
+            "model": cube["models"][row["model_idx"]]["name"],
+            "duration_min": row["duration_min"],
+            "tokens": row["tokens"],
+            "cost": row["cost"],
+            **{k: row[k] for k in ("title", "dispatched") if k in row},
+        }
+        for row in session_rows
+    ]
+    py_html = html_report._render_session_section(
+        {"top_sessions": top_sessions},
+        lang,
+    )
+    py_table = re.search(r'<div class="table-wrap">.*?</div>', py_html, re.S)
+    assert py_table
+    py_earlier_html = html_report._render_session_section({"top_sessions": [top_sessions[2]]}, lang)
+    py_earlier_table = re.search(r'<div class="table-wrap">.*?</div>', py_earlier_html, re.S)
+    assert py_earlier_table
+
+    config = json.loads(html_report._share_config_json(lang, interactive=True))
+    prefix = NODE_HARNESS.split("\nglobal.document = {querySelector: () => null", 1)[0]
+    script = prefix.replace("__REPORT_DAILY_CHART_JS__", json.dumps(REPORT_DAILY_CHART_JS)).replace(
+        "__REPORT_FILTER_JS__", json.dumps(REPORT_FILTER_JS)
+    )
+    script += f"""
+function escHtml(s) {{
+  return String(s)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}}
+function serialize(node) {{
+  if (node.tagName === '#text') return escHtml(node._text);
+  const attrs = [];
+  if (node.className) attrs.push(`class="${{escHtml(node.className)}}"`);
+  for (const [k, v] of Object.entries(node.attributes)) {{
+    if (k === 'class') continue;
+    const isFlag = v === '' && (k === 'data-mask' || k === 'aria-hidden');
+    attrs.push(isFlag ? k : `${{k}}="${{escHtml(v)}}"`);
+  }}
+  const styleEntries = Object.entries(node.style || {{}}).map(([k, v]) => `${{k}}:${{v}}`);
+  if (styleEntries.length) attrs.push(`style="${{escHtml(styleEntries.join(';'))}}"`);
+  const attrStr = attrs.length ? ' ' + attrs.join(' ') : '';
+  const inner = escHtml(node._text || '') + node.children.map(serialize).join('');
+  return `<${{node.tagName}}${{attrStr}}>${{inner}}</${{node.tagName}}>`;
+}}
+const env = makeEnvironment({json.dumps(cube)}, {{}}, false, {json.dumps(session_rows)}, true);
+Object.assign(shareConfig, {json.dumps(config)});
+run(env);
+assert.equal(
+  serialize(env.sessionSection.querySelector('.table-wrap')),
+  {json.dumps(py_table.group(0))}
+);
+window.usageReportFilter.applyBounds({{from: '2026-12-20', to: '2026-12-20'}});
+assert.equal(
+  serialize(env.sessionSection.querySelector('.table-wrap')),
+  {json.dumps(py_earlier_table.group(0))}
+);
+// Empty date range renders the empty message.
+window.usageReportFilter.applyBounds({{from: '2026-12-21', to: '2026-12-21'}});
+assert.ok(env.sessionSection.querySelector('.empty'));
+// Composition inside .report-appendix updates on date filter change.
+const comp = env.appendix.querySelector('.composition-section');
+assert.equal(comp.hidden, true);
+window.usageReportFilter.applyBounds({{from: '2026-12-20', to: '2026-12-22'}});
+assert.equal(comp.hidden, false);
+assert.equal(comp.querySelectorAll('.composition-item').length, 2);
+"""
+    path = tmp_path / f"session-parity-{lang}.cjs"
+    path.write_text(script, encoding="utf-8")
+    subprocess.run([NODE or "node", str(path)], check=True, capture_output=True, text=True)
+
+
+@pytest.mark.skipif(NODE is None, reason="Node.js is unavailable")
+def test_usual_day_ratios_boundaries_cutoff_and_today_cards(tmp_path: Path) -> None:
+    from ui import html_report
+
+    config = json.loads(html_report._share_config_json("en", interactive=True))
+    prefix = NODE_HARNESS.split("\nglobal.document = {querySelector: () => null", 1)[0]
+    script = prefix.replace("__REPORT_DAILY_CHART_JS__", json.dumps(REPORT_DAILY_CHART_JS)).replace(
+        "__REPORT_FILTER_JS__", json.dumps(REPORT_FILTER_JS)
+    )
+    script += f"""
+const dates = Array.from({{length: 16}}, (_, i) =>
+  new Date(Date.UTC(2026, 4, 1 + i)).toISOString().slice(0, 10)
+);
+// Active days in prior 14 (05-02..05-15): 3 days * 100 tokens, $1.00 => usual = 100, $1.00.
+function makeCube(todayTokens, cacheRead = 0, extraPriorDays = [1, 5, 10]) {{
+  const rows = extraPriorDays.map((idx) => [idx, 0, 0, 0, 100, 0, 0, 0, 1.0, 1]);
+  if (todayTokens > 0) {{
+    rows.push([15, 0, 0, 0, todayTokens - cacheRead, 0, 0, cacheRead, 2.0, 1]);
+  }}
+  return {{
+    today: '2026-05-16',
+    dates,
+    agents: [{{id: 'claude-code', name: 'Claude Code'}}],
+    models: [{{name: 'claude-sonnet', cost_known: true}}],
+    projects: ['demo'],
+    rows,
+  }};
+}}
+
+function setupEnv(cube) {{
+  const env = makeEnvironment(cube, {{}}, false, [], true);
+  Object.assign(shareConfig, {json.dumps(config)});
+  const prompt = env.trendSection.querySelector('.prompt');
+  const tokBtn = document.createElement('button');
+  tokBtn.dataset.dailyMode = 'tokens';
+  const costBtn = document.createElement('button');
+  costBtn.dataset.dailyMode = 'cost';
+  prompt.append(tokBtn, costBtn);
+  return run(env);
+}}
+
+// 1. Ratio >= 1.15 (exact boundary 1.15 -> rounds to 1.2x over)
+let env = setupEnv(makeCube(115, 23));
+window.usageReportFilter.applyBounds({{from: '2026-05-16', to: '2026-05-16'}});
+assert.equal(
+  env.narrativeNode.textContent,
+  'Today so far is 1.2× a usual day. Biggest project: demo.'
+);
+assert.equal(env.cardsSection.children.length, 2);
+assert.deepEqual(env.cardsSection.children.map((c) => c.dataset.card), ['tokens', 'cost']);
+assert.equal(env.cardsSection.children[0].querySelector('b').getAttribute('title'), '115');
+assert.equal(
+  env.cardsSection.children[0].querySelector('i').textContent,
+  'usual day: about 100'
+);
+assert.equal(env.cardsSection.children[1].querySelector('i').textContent, 'usual day: about $1.00');
+assert.equal(env.trendSection.querySelectorAll('.daily-avg-line').length, 1);
+env.trendSection.querySelectorAll('[data-daily-mode]')
+  .find((b) => b.dataset.dailyMode === 'cost').fire('click');
+assert.equal(env.trendSection.querySelectorAll('.daily-avg-line').length, 1);
+
+// 2. Ratio just below 1.15 (1.14) and exact 0.85 -> near usual day
+for (const tok of [114, 85]) {{
+  env = setupEnv(makeCube(tok));
+  window.usageReportFilter.applyBounds({{from: '2026-05-16', to: '2026-05-16'}});
+  assert.equal(
+    env.narrativeNode.textContent,
+    'Today so far is about a usual day. Biggest project: demo.'
+  );
+}}
+
+// 3. Ratio below 0.85 (0.84) -> under usual day (84%)
+env = setupEnv(makeCube(84));
+window.usageReportFilter.applyBounds({{from: '2026-05-16', to: '2026-05-16'}});
+assert.equal(
+  env.narrativeNode.textContent,
+  'Today so far is 84% of a usual day. Biggest project: demo.'
+);
+
+// 4. Non-today single day uses MM/DD date label and keeps usual-day line on cards
+env = setupEnv({{...makeCube(84), today: '2026-05-20'}});
+window.usageReportFilter.applyBounds({{from: '2026-05-16', to: '2026-05-16'}});
+assert.equal(
+  env.narrativeNode.textContent,
+  '05/16 is 84% of a usual day. Biggest project: demo.'
+);
+assert.equal(env.cardsSection.children[0].querySelector('i').textContent, 'usual day: about 100');
+
+// 5. Fewer than 3 active days in prior 14 -> no usual day, 2 cards, no avg line
+env = setupEnv(makeCube(200, 0, [1, 10]));
+window.usageReportFilter.applyBounds({{from: '2026-05-16', to: '2026-05-16'}});
+assert.equal(env.narrativeNode.textContent, 'Today so far, your biggest project is demo.');
+assert.equal(env.cardsSection.children.length, 2);
+assert.equal(env.trendSection.querySelectorAll('.daily-avg-line').length, 0);
+assert.equal(
+  env.trendSection.querySelector('.report-subtitle').textContent,
+  'Faded bars are the previous 14 days'
+);
+
+// 6. Prior 14 days extending before firstTokenDate: no comparison period, background clamped
+const shortCube = {{
+  today: '2026-05-16',
+  dates,
+  agents: [{{id: 'claude-code', name: 'Claude Code'}}],
+  models: [{{name: 'claude-sonnet', cost_known: true}}],
+  projects: ['old-proj', 'brand-new'],
+  rows: [
+    [12, 0, 0, 0, 100, 0, 0, 0, 1, 1],
+    [13, 0, 0, 0, 100, 0, 0, 0, 1, 1],
+    [14, 0, 0, 0, 100, 0, 0, 0, 1, 1],
+    [15, 0, 0, 1, 200, 0, 0, 0, 2, 1],
+  ],
+}};
+env = setupEnv(shortCube);
+const shortSummary = window.usageReportFilter.applyBounds({{from: '2026-05-16', to: '2026-05-16'}});
+assert.equal(shortSummary.hasPrevious, false);
+assert.equal(env.trendSection.querySelectorAll('.daily-bar.is-context').length, 3);
+assert.equal(env.trendSection.querySelectorAll('.daily-bar').length, 4);
+"""
+    path = tmp_path / "usual-day.cjs"
+    path.write_text(script, encoding="utf-8")
+    subprocess.run([NODE or "node", str(path)], check=True, capture_output=True, text=True)
+
+
+@pytest.mark.skipif(NODE is None, reason="Node.js is unavailable")
+def test_switch_today_and_back_to_all_weekly_threshold_and_blank_tools(tmp_path: Path) -> None:
+    from ui import html_report
+
+    config = json.loads(html_report._share_config_json("en", interactive=True))
+    # 71 days starting Monday 2026-04-06 -> 10 complete weeks + 1 day in progress (06-15)
+    dates = [(date(2026, 4, 6) + timedelta(days=i)).isoformat() for i in range(71)]
+    cube = {
+        "today": dates[70],
+        "dates": dates,
+        "agents": [
+            {"id": "claude-code", "name": "Claude Code"},
+            {"id": "codex", "name": "Codex"},
+            {"id": "antigravity", "name": "Antigravity"},
+        ],
+        "models": [{"name": "m1", "cost_known": True}],
+        "projects": ["p1"],
+        "rows": [
+            *[[i, 0, 0, 0, 100, 0, 0, 0, 1.0, 1] for i in range(70)],
+            [69, 2, 0, 0, 50, 0, 0, 0, 0.5, 1],
+            [70, 1, 0, 0, 200, 0, 0, 0, 2.0, 1],
+        ],
+    }
+    prefix = NODE_HARNESS.split("\nglobal.document = {querySelector: () => null", 1)[0]
+    script = prefix.replace("__REPORT_DAILY_CHART_JS__", json.dumps(REPORT_DAILY_CHART_JS)).replace(
+        "__REPORT_FILTER_JS__", json.dumps(REPORT_FILTER_JS)
+    )
+    script += f"""
+const cube = {json.dumps(cube)};
+const env = makeEnvironment(cube, {{}}, false, [], true);
+Object.assign(shareConfig, {json.dumps(config)});
+const claudeRow = env.tools.querySelectorAll('.tool-row')
+  .find((r) => r.dataset.agentId === 'claude-code');
+const plan = document.createElement('span');
+plan.className = 'sub-plan';
+plan.textContent = 'Claude Max';
+claudeRow.append(plan);
+run(env);
+
+const snapshotState = () => JSON.stringify({{
+  period: env.period.textContent,
+  narrative: env.narrativeNode.textContent,
+  cards: env.cardsSection.children.map((c) => [
+    c.dataset.card,
+    c.querySelector('b')?.textContent,
+    c.querySelector('b')?.getAttribute('title'),
+    c.querySelector('i')?.textContent,
+  ]),
+  tools: env.tools.querySelectorAll('.tool-row').map((r) => [
+    r.dataset.agentId || '',
+    r.querySelector('.sub-agent')?.textContent,
+    r.querySelector('.sub-plan')?.textContent || '',
+    r.querySelector('.tokens')?.textContent || '',
+  ]),
+  weeklyCount: env.trendSection.querySelectorAll('.weekly-column').length,
+}});
+
+const initial = snapshotState();
+assert.equal(env.trendSection.querySelectorAll('.weekly-column').length, 11);
+
+// A short range shows days, not weeks
+window.usageReportFilter.applyBounds({{from: '2026-06-01', to: '2026-06-10'}});
+assert.equal(env.trendSection.querySelectorAll('.weekly-column').length, 0);
+assert.equal(env.trendSection.querySelector('.report-subtitle').textContent, 'Daily token usage');
+
+// Switch to today -> 2 cards, no weekly chart, blank tools omitted
+env.shortcutButtons.find((b) => b.dataset.range === 'today').fire('click');
+assert.equal(env.cardsSection.children.length, 2);
+assert.equal(env.trendSection.querySelectorAll('.weekly-column').length, 0);
+assert.deepEqual(
+  env.tools.querySelectorAll('.tool-row').map((r) => r.querySelector('.sub-agent').textContent),
+  ['Codex', 'Claude Code']
+);
+
+// Switch back to all -> identical to initial state
+env.shortcutButtons.find((b) => b.dataset.range === 'all').fire('click');
+assert.equal(snapshotState(), initial);
+"""
+    path = tmp_path / "roundtrip-and-blank-tools.cjs"
+    path.write_text(script, encoding="utf-8")
+    subprocess.run([NODE or "node", str(path)], check=True, capture_output=True, text=True)
+
+
+def test_python_tools_body_omits_unused_tools_without_subscription() -> None:
+    from analyzer.reporter import AgentReportRow
+    from ui import html_report
+
+    agents: list[AgentReportRow] = [
+        {
+            "id": "codex",
+            "name": "Codex",
+            "tokens": 200,
+            "input_tokens": 200,
+            "output_tokens": 0,
+            "cache_creation_tokens": 0,
+            "cache_read_tokens": 0,
+            "cost": 2.0,
+            "sessions": 1,
+            "messages": 1,
+            "pct": 100.0,
+        },
+        {
+            "id": "antigravity",
+            "name": "Antigravity",
+            "tokens": 0,
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cache_creation_tokens": 0,
+            "cache_read_tokens": 0,
+            "cost": 0.0,
+            "sessions": 0,
+            "messages": 0,
+            "pct": 0.0,
+        },
+    ]
+    rendered = html_report._tools_body(
+        subs=[
+            {"agent": "Claude Code", "plan": "Claude Max", "since": None},
+            {"agent": "EmptySub", "plan": None, "since": None},
+        ],
+        agents=agents,
+        grouped_models=[],
+        lang="en",
+    )
+    assert "Codex" in rendered
+    assert "Claude Code" in rendered
+    assert "Antigravity" not in rendered
+    assert "EmptySub" not in rendered
+
+
+@pytest.mark.skipif(NODE is None, reason="Node.js is unavailable")
+@pytest.mark.parametrize("lang", ["zh-TW", "en", "zh-CN", "ja", "ko"])
+def test_project_list_one_percent_cutoff_and_mask_labels_match_python_and_js(
+    tmp_path: Path, lang: str
+) -> None:
+    import csv as csv_module
+    import io
+
+    from tests.test_report_headings import Texts
+    from ui import html_report
+
+    projects = [f"proj-{i:02d}" for i in range(1, 12)]
+    dates = ["2026-05-19", "2026-05-20", "2026-05-21", "2026-05-22"]
+    cube: dict[str, Any] = {
+        "today": "2026-05-22",
+        "dates": dates,
+        "agents": [{"id": "codex", "name": "Codex"}],
+        "models": [{"name": "gpt-test", "cost_known": True}],
+        "projects": projects,
+        "rows": [
+            # 05-20: 4th project is 0.9% (9 / 1000) -> merged into Other projects.
+            [1, 0, 0, 0, 500, 0, 0, 0, 5.0, 1],
+            [1, 0, 0, 1, 300, 0, 0, 0, 3.0, 1],
+            [1, 0, 0, 2, 191, 0, 0, 0, 1.91, 1],
+            [1, 0, 0, 3, 9, 0, 0, 0, 0.09, 1],
+            # 05-21: 3rd project is 0.1% (1 / 1000) -> kept; 4th is 0.1% -> merged.
+            [2, 0, 0, 0, 990, 0, 0, 0, 9.9, 1],
+            [2, 0, 0, 1, 8, 0, 0, 0, 0.08, 1],
+            [2, 0, 0, 2, 1, 0, 0, 0, 0.01, 1],
+            [2, 0, 0, 3, 1, 0, 0, 0, 0.01, 1],
+        ],
+    }
+
+    def slice_data(day: str) -> dict[str, Any]:
+        idx = dates.index(day)
+        day_rows = [r for r in cube["rows"] if r[0] == idx]
+        total = sum(sum(r[4:8]) for r in day_rows)
+        by_proj = sorted(
+            [
+                {
+                    "project": projects[r[3]],
+                    "tokens": sum(r[4:8]),
+                    "cost": r[8],
+                    "cost_known": True,
+                    "pct": sum(r[4:8]) / total * 100,
+                }
+                for r in day_rows
+            ],
+            key=lambda p: -p["tokens"],
+        )
+        return {
+            "date_from": day,
+            "date_to": day,
+            "cube": cube,
+            "summary": {
+                "total_tokens": total,
+                "cost_usd": sum(r[8] for r in day_rows),
+                "total_days": 1,
+            },
+            "by_project": by_proj,
+            "by_model": [{"model": "gpt-test", "tokens": total, "pct": 100.0}],
+            "daily_trend": [{"date": day, "tokens": total, "cost": sum(r[8] for r in day_rows)}],
+            "comparison": {"period": "custom", "has_prev": False},
+        }
+
+    expected_other = html_report._t(lang, "project_others")
+    if lang == "zh-TW":
+        assert expected_other == "其他專案"
+    elif lang == "en":
+        assert expected_other == "Other projects"
+
+    py_09 = html_report._render_project_section(slice_data("2026-05-20"), lang)
+    py_01 = html_report._render_project_section(slice_data("2026-05-21"), lang)
+    assert Texts(py_09, "name").values == ["proj-01", "proj-02", "proj-03", expected_other]
+    assert Texts(py_09, "pct").values == ["50.0%", "30.0%", "19.1%", "0.9%"]
+    assert Texts(py_01, "name").values == ["proj-01", "proj-02", "proj-03", expected_other]
+    assert Texts(py_01, "pct").values == ["99.0%", "0.8%", "0.1%", "0.1%"]
+
+    # CSV still includes proj-04 on 05-20.
+    csv_09 = list(
+        csv_module.DictReader(
+            io.StringIO(html_report._build_csv_data(slice_data("2026-05-20"), lang))
+        )
+    )
+    assert [row["name"] for row in csv_09 if row["type"] == "project"] == [
+        "proj-01",
+        "proj-02",
+        "proj-03",
+        "proj-04",
+    ]
+
+    config = json.loads(html_report._share_config_json(lang, interactive=True))
+    prefix = NODE_HARNESS.split("\nglobal.document = {querySelector: () => null", 1)[0]
+    script = prefix.replace("__REPORT_DAILY_CHART_JS__", json.dumps(REPORT_DAILY_CHART_JS)).replace(
+        "__REPORT_FILTER_JS__", json.dumps(REPORT_FILTER_JS)
+    )
+    script += f"""
+let env = makeEnvironment({json.dumps(cube)}, {{}}, false, [], true);
+Object.assign(shareConfig, {json.dumps(config)});
+run(env);
+
+const readProjects = () => env.projectList.children.map((r) => [
+  r.querySelector('.name')?.textContent || '',
+  r.querySelector('.pct')?.textContent || '',
+]);
+
+window.usageReportFilter.applyBounds({{from: '2026-05-20', to: '2026-05-20'}});
+assert.deepEqual(readProjects(), [
+  ['proj-01', '50.0%'],
+  ['proj-02', '30.0%'],
+  ['proj-03', '19.1%'],
+  [{json.dumps(expected_other)}, '0.9%'],
+]);
+assert.equal(window.usageReportFilter.buildCsv(false).includes('proj-04'), true);
+
+window.usageReportFilter.applyBounds({{from: '2026-05-21', to: '2026-05-21'}});
+assert.deepEqual(readProjects(), [
+  ['proj-01', '99.0%'],
+  ['proj-02', '0.8%'],
+  ['proj-03', '0.1%'],
+  [{json.dumps(expected_other)}, '0.1%'],
+]);
+"""
+    path = tmp_path / f"project-cutoff-{lang}.cjs"
+    path.write_text(script, encoding="utf-8")
+    subprocess.run([NODE or "node", str(path)], check=True, capture_output=True, text=True)
+
+
+@pytest.mark.skipif(NODE is None, reason="Node.js is unavailable")
+@pytest.mark.parametrize("lang", ["zh-TW", "en", "zh-CN", "ja", "ko"])
+def test_kpi_same_as_prev_within_half_percent_matches_python_and_js(
+    tmp_path: Path, lang: str
+) -> None:
+    from ui import html_report
+
+    dates = [(date(2026, 5, 1) + timedelta(days=i)).isoformat() for i in range(14)]
+    cube: dict[str, Any] = {
+        "today": dates[-1],
+        "dates": dates,
+        "agents": [{"id": "codex", "name": "Codex"}],
+        "models": [{"name": "gpt-test", "cost_known": True}],
+        "projects": ["usage"],
+        "rows": [
+            [0, 0, 0, 0, 1000, 0, 0, 0, 10.0, 1],
+            [7, 0, 0, 0, 1003, 0, 0, 0, 10.03, 1],
+        ],
+    }
+    data: dict[str, Any] = {
+        "date_from": dates[7],
+        "date_to": dates[13],
+        "summary": {"total_tokens": 1003, "cost_usd": 10.03, "active_days": 1, "total_days": 7},
+        "comparison": {"has_prev": True, "prev_tokens": 1000, "prev_cost": 10.0},
+        "cube": cube,
+    }
+    expected_same = html_report._t(lang, "kpi_same_as_prev")
+    if lang == "zh-TW":
+        assert expected_same == "跟前期差不多"
+    elif lang == "en":
+        assert expected_same == "about the same as the previous period"
+
+    py_cards = {c[0]: c for c in html_report._summary_cards(cast(ReportData, data), lang)}
+    expected_tokens = f"{expected_same}\n{html_report._t(lang, 'kpi_average', value='143')}"
+    assert py_cards["tokens"][3] == expected_tokens
+    assert py_cards["cost"][3] == expected_same
+
+    config = json.loads(html_report._share_config_json(lang, interactive=True))
+    prefix = NODE_HARNESS.split("\nglobal.document = {querySelector: () => null", 1)[0]
+    script = prefix.replace("__REPORT_DAILY_CHART_JS__", json.dumps(REPORT_DAILY_CHART_JS)).replace(
+        "__REPORT_FILTER_JS__", json.dumps(REPORT_FILTER_JS)
+    )
+    script += f"""
+const env = makeEnvironment({json.dumps(cube)}, {{}}, false, [], true);
+Object.assign(shareConfig, {json.dumps(config)});
+run(env);
+window.usageReportFilter.applyBounds({{from: {json.dumps(dates[7])}, to: {json.dumps(dates[13])}}});
+assert.equal(env.cards.tokens.querySelector('i').textContent, {json.dumps(expected_tokens)});
+assert.equal(env.cards.cost.querySelector('i').textContent, {json.dumps(expected_same)});
+"""
+    path = tmp_path / f"kpi-same-{lang}.cjs"
+    path.write_text(script, encoding="utf-8")
+    subprocess.run([NODE or "node", str(path)], check=True, capture_output=True, text=True)
+
+
+@pytest.mark.skipif(NODE is None, reason="Node.js is unavailable")
+@pytest.mark.parametrize("lang", ["zh-TW", "en", "zh-CN", "ja", "ko"])
+def test_source_note_dates_three_formats_match_python_and_js(tmp_path: Path, lang: str) -> None:
+    from ui import html_report
+
+    dates = [(date(2026, 5, 1) + timedelta(days=i)).isoformat() for i in range(16)]
+    cube: dict[str, Any] = {
+        "today": dates[-1],
+        "dates": dates,
+        "agents": [{"id": "codex", "name": "Codex"}],
+        "models": [{"name": "gpt-test", "cost_known": True}],
+        "projects": ["usage"],
+        "rows": [
+            [0, 0, 0, 0, 100, 0, 0, 0, 1.0, 1],
+            [15, 0, 0, 0, 200, 0, 0, 0, 2.0, 1],
+        ],
+    }
+
+    def py_source(start: str, end: str, kind: str) -> str:
+        matching = [r for r in cube["rows"] if start <= dates[r[0]] <= end]
+        return html_report._report_heading(
+            {
+                "cube": cube,
+                "date_from": start,
+                "date_to": end,
+                "summary": {"total_tokens": sum(sum(r[4:8]) for r in matching)},
+                "by_agent": [
+                    {
+                        "id": "codex",
+                        "name": "Codex",
+                        "tokens": sum(sum(r[4:8]) for r in matching),
+                    }
+                ],
+                "daily_trend": [],
+            },
+            lang,
+            kind,
+        )[2]
+
+    py_single_tools = py_source("2026-05-16", "2026-05-16", "tools")
+    py_single_trend_bg = py_source("2026-05-16", "2026-05-16", "trend")
+    py_multi_tools = py_source("2026-05-01", "2026-05-16", "tools")
+    py_multi_trend = py_source("2026-05-01", "2026-05-16", "trend")
+
+    if lang == "zh-TW":
+        assert py_single_tools == "資料來源：本機 Codex 使用紀錄 · 2026-05-16"
+        assert py_single_trend_bg == "資料來源：本機 Codex 使用紀錄 · 2026-05-02 – 2026-05-16"
+        assert py_multi_tools == "資料來源：本機 Codex 使用紀錄 · 2026-05-01 – 2026-05-16"
+        assert py_multi_trend == "資料來源：本機 Codex 使用紀錄 · 2026-05-01 – 2026-05-16"
+    elif lang == "en":
+        assert py_single_tools == "Source: local Codex usage logs · 2026-05-16"
+        assert py_single_trend_bg == "Source: local Codex usage logs · 2026-05-02 – 2026-05-16"
+        assert py_multi_tools == "Source: local Codex usage logs · 2026-05-01 – 2026-05-16"
+        assert py_multi_trend == "Source: local Codex usage logs · 2026-05-01 – 2026-05-16"
+
+    config = json.loads(html_report._share_config_json(lang, interactive=True))
+    prefix = NODE_HARNESS.split("\nglobal.document = {querySelector: () => null", 1)[0]
+    script = prefix.replace("__REPORT_DAILY_CHART_JS__", json.dumps(REPORT_DAILY_CHART_JS)).replace(
+        "__REPORT_FILTER_JS__", json.dumps(REPORT_FILTER_JS)
+    )
+    script += f"""
+const env = makeEnvironment({json.dumps(cube)}, {{}}, false, [], true);
+Object.assign(shareConfig, {json.dumps(config)});
+run(env);
+
+window.usageReportFilter.applyBounds({{from: '2026-05-16', to: '2026-05-16'}});
+assert.equal(
+  env.toolsSection.querySelector('.report-source').textContent,
+  {json.dumps(py_single_tools)},
+);
+assert.equal(
+  env.trendSection.querySelector('.report-source').textContent,
+  {json.dumps(py_single_trend_bg)},
+);
+
+window.usageReportFilter.applyBounds({{from: '2026-05-01', to: '2026-05-16'}});
+assert.equal(
+  env.toolsSection.querySelector('.report-source').textContent,
+  {json.dumps(py_multi_tools)},
+);
+assert.equal(
+  env.trendSection.querySelector('.report-source').textContent,
+  {json.dumps(py_multi_trend)},
+);
+"""
+    path = tmp_path / f"source-dates-{lang}.cjs"
+    path.write_text(script, encoding="utf-8")
+    subprocess.run([NODE or "node", str(path)], check=True, capture_output=True, text=True)
+
+
+@pytest.mark.skipif(NODE is None, reason="Node.js is unavailable")
+@pytest.mark.parametrize("lang", ["zh-TW", "en", "zh-CN", "ja", "ko"])
+def test_daily_chart_cost_mode_formatting_and_tokens_parity(tmp_path: Path, lang: str) -> None:
+    from tests.test_report_headings import Texts
+    from ui import html_report
+    from ui.report_daily_chart import render_daily_chart
+
+    dates = [(date(2026, 5, 1) + timedelta(days=i)).isoformat() for i in range(34)]
+    # Claude Code: 33 * $390 + $232.30 = $13,102.30 (max daily cost $390 -> Y-axis top $400).
+    # Grok: 1,000 tokens with $0 unpriced cost -> legend shows '—' in cost mode.
+    cube: dict[str, Any] = {
+        "today": dates[-1],
+        "dates": dates,
+        "agents": [
+            {"id": "claude-code", "name": "Claude Code"},
+            {"id": "grok", "name": "Grok"},
+        ],
+        "models": [
+            {"name": "claude-sonnet", "cost_known": True},
+            {"name": "unknown", "cost_known": False},
+        ],
+        "projects": ["usage"],
+        "rows": [
+            *[[i, 0, 0, 0, 1000, 0, 0, 0, 390.0, 1] for i in range(33)],
+            [33, 0, 0, 0, 500, 0, 0, 0, 232.3, 1],
+            [0, 1, 1, 0, 1000, 0, 0, 0, 0.0, 1],
+        ],
+    }
+    py_chart = render_daily_chart(
+        cube,
+        lambda key: html_report._t(lang, key),
+        html_report._fmt_tokens,
+        html_report._fmt_cost,
+        date_from=dates[0],
+        date_to=dates[-1],
+    )
+    assert html_report._fmt_cost(13102.30) == "$13,102.30"
+    assert html_report._fmt_cost(None) == "—"
+
+    config = json.loads(html_report._share_config_json(lang, interactive=True))
+    prefix = NODE_HARNESS.split("\nglobal.document = {querySelector: () => null", 1)[0]
+    script = prefix.replace("__REPORT_DAILY_CHART_JS__", json.dumps(REPORT_DAILY_CHART_JS)).replace(
+        "__REPORT_FILTER_JS__", json.dumps(REPORT_FILTER_JS)
+    )
+    script += f"""
+const env = makeEnvironment({json.dumps(cube)}, {{}}, false, [], true);
+const prompt = env.trendSection.querySelector('.prompt');
+const tokBtn = document.createElement('button');
+tokBtn.dataset.dailyMode = 'tokens';
+const costBtn = document.createElement('button');
+costBtn.dataset.dailyMode = 'cost';
+prompt.append(tokBtn, costBtn);
+Object.assign(shareConfig, {json.dumps(config)});
+run(env);
+
+// Tokens mode matches Python output.
+assert.deepEqual(
+  env.trendSection.querySelectorAll('.daily-y-label').map((n) => n.textContent),
+  {json.dumps(Texts(py_chart, "daily-y-label").values)}
+);
+assert.deepEqual(
+  env.trendSection.querySelectorAll('.daily-peak-label').map((n) => n.textContent),
+  {json.dumps(Texts(py_chart, "daily-peak-label").values)}
+);
+assert.deepEqual(
+  env.trendSection.querySelectorAll('.daily-legend-item').map((n) =>
+    n.querySelectorAll('span,b').map((c) => c.textContent)
+  ),
+  [['Claude Code', '33.5K'], ['Grok', '1.0K']]
+);
+
+// Cost mode: integer dollar ticks ($400), comma-separated legend ($13,102.30), unpriced tool '—'.
+costBtn.fire('click');
+assert.deepEqual(
+  env.trendSection.querySelectorAll('.daily-y-label').map((n) => n.textContent),
+  ['$400', '$300', '$200', '$100', '$0']
+);
+assert.deepEqual(
+  env.trendSection.querySelectorAll('.daily-legend-item').map((n) =>
+    n.querySelectorAll('span,b').map((c) => c.textContent)
+  ),
+  [['Claude Code', '$13,102.30'], ['Grok', '—']]
+);
+"""
+    path = tmp_path / f"daily-cost-{lang}.cjs"
+    path.write_text(script, encoding="utf-8")
+    subprocess.run([NODE or "node", str(path)], check=True, capture_output=True, text=True)
+
+
+@pytest.mark.skipif(NODE is None, reason="Node.js is unavailable")
+def test_averages_start_at_the_first_recorded_day_in_python_and_js(tmp_path: Path) -> None:
+    """Activity-only days before the first token record must not drag the averages down."""
+    from ui import html_report
+
+    dates = [(date(2026, 5, 1) + timedelta(days=i)).isoformat() for i in range(20)]
+    rows = [[i, 0, 0, 1, 100, 0, 0, 0, 1.0, 1] for i in range(10, 19)]
+    rows += [[19, 0, 0, 1, 250, 0, 0, 0, 1.0, 1], [19, 0, 0, 0, 750, 0, 0, 0, 1.0, 1]]
+    cube = {
+        "today": dates[-1],
+        "claude_activity_dates": dates[:10],
+        "dates": dates,
+        "agents": [{"id": "claude-code", "name": "Claude Code"}],
+        "models": [{"name": "claude-opus", "cost_known": True}],
+        "projects": ["burst", "steady"],
+        "rows": rows,
+    }
+    data: Any = {
+        "cube": cube,
+        "date_from": dates[0],
+        "date_to": dates[-1],
+        "summary": {"total_tokens": 1900, "total_days": 20, "messages": 11},
+        "by_project": [
+            {"project": "steady", "tokens": 1150, "pct": 60.5},
+            {"project": "burst", "tokens": 750, "pct": 39.5},
+        ],
+        "by_model": [{"model": "claude-opus", "tokens": 1900, "pct": 100.0}],
+        "daily_trend": [
+            {"date": day, "tokens": 0 if i < 10 else 1000 if i == 19 else 100, "cost": 0.0}
+            for i, day in enumerate(dates)
+        ],
+        "comparison": {"period": "all", "has_prev": False},
+    }
+    narrative = "Your biggest project was steady, at 61% of usage."
+    average = "190 a day on average"
+    assert html_report._narrative(data, "en", False) == narrative
+    data["summary"] |= {"cost_usd": 11.0, "active_days": 20}
+    assert html_report._summary_cards(data, "en")[0][3] == average
+    trend = html_report._render_trend_section(data, "en", date.fromisoformat(dates[-1]))
+    assert 'top:96.11%">05/20</span>' in trend
+    assert '">05/01</span>' not in trend and '">05/10</span>' not in trend
+
+    config = json.loads(html_report._share_config_json("en", interactive=True))
+    prefix = NODE_HARNESS.split("\nglobal.document = {querySelector: () => null", 1)[0]
+    script = prefix.replace("__REPORT_DAILY_CHART_JS__", json.dumps(REPORT_DAILY_CHART_JS)).replace(
+        "__REPORT_FILTER_JS__", json.dumps(REPORT_FILTER_JS)
+    )
+    script += f"""
+const env = makeEnvironment({json.dumps(cube)}, {{}}, false, [], true);
+Object.assign(shareConfig, {json.dumps(config)});
+run(env);
+window.usageReportFilter.applyBounds({{from: {json.dumps(dates[0])}, to: {json.dumps(dates[-1])}}});
+assert.equal(env.narrativeNode.textContent, {json.dumps(narrative)});
+assert.equal(env.cardsSection.children[0].querySelector('i').textContent, {json.dumps(average)});
+const days = env.trendSection.querySelectorAll('.daily-x-label').map((n) => n.textContent);
+assert.deepEqual([days[0], days[days.length - 1]], ['05/11', '05/20']);
+"""
+    path = tmp_path / "recorded-days.cjs"
+    path.write_text(script, encoding="utf-8")
+    subprocess.run([NODE or "node", str(path)], check=True, capture_output=True, text=True)
+
+
+@pytest.mark.skipif(NODE is None, reason="Node.js is unavailable")
+def test_seven_days_compare_with_the_previous_four_weeks_in_python_and_js(tmp_path: Path) -> None:
+    from analyzer import reporter
+    from ui import html_report
+
+    dates = [(date(2026, 3, 1) + timedelta(days=i)).isoformat() for i in range(35)]
+    # The week right before is a spike; an average week is 1400 tokens.
+    weekly = [100, 100, 100, 500, 150]
+    cube = {
+        "today": dates[-1],
+        "dates": dates,
+        "agents": [{"id": "codex", "name": "Codex"}],
+        "models": [{"name": "gpt-test", "cost_known": True}],
+        "projects": ["usage"],
+        "rows": [[i, 0, 0, 0, weekly[i // 7], 0, 0, 0, weekly[i // 7] / 100, 1] for i in range(35)],
+    }
+    entries = [
+        UsageEntry(
+            datetime.fromisoformat(day).replace(tzinfo=UTC),
+            "s",
+            "",
+            "",
+            "gpt-test",
+            weekly[i // 7],
+            0,
+            0,
+            0,
+            weekly[i // 7] / 100,
+            "usage",
+            "codex",
+        )
+        for i, day in enumerate(dates)
+    ]
+    comparison = reporter._build_comparison(
+        entries,
+        {id(entry): entry.timestamp.date() for entry in entries},
+        "last7",
+        date.fromisoformat(dates[28]),
+        date.fromisoformat(dates[34]),
+        date.fromisoformat(dates[0]),
+    )
+    assert comparison["prev_tokens"] == 1400
+    data: Any = {
+        "cube": cube,
+        "date_from": dates[28],
+        "date_to": dates[34],
+        "summary": {"total_tokens": 1050, "cost_usd": 10.5, "active_days": 7, "total_days": 7},
+        "comparison": comparison,
+    }
+    expected = "↓25% vs previous 4-week average\n150 a day on average"
+    assert html_report._summary_cards(data, "en")[0][3] == expected
+
+    config = json.loads(html_report._share_config_json("en", interactive=True))
+    prefix = NODE_HARNESS.split("\nglobal.document = {querySelector: () => null", 1)[0]
+    script = prefix.replace("__REPORT_DAILY_CHART_JS__", json.dumps(REPORT_DAILY_CHART_JS)).replace(
+        "__REPORT_FILTER_JS__", json.dumps(REPORT_FILTER_JS)
+    )
+    script += f"""
+const env = makeEnvironment({json.dumps(cube)}, {{}}, false, [], true);
+Object.assign(shareConfig, {json.dumps(config)});
+run(env);
+const tokensHint = (from) => {{
+  window.usageReportFilter.applyBounds({{from, to: {json.dumps(dates[34])}}});
+  return env.cardsSection.children[0].querySelector('i').textContent;
+}};
+assert.equal(tokensHint({json.dumps(dates[28])}), {json.dumps(expected)});
+// Any other length still compares with the same number of days before it.
+assert.ok(tokensHint({json.dumps(dates[27])}).includes(shareConfig.vsPrevious));
+"""
+    path = tmp_path / "usual-week.cjs"
+    path.write_text(script, encoding="utf-8")
+    subprocess.run([NODE or "node", str(path)], check=True, capture_output=True, text=True)
+
+
+@pytest.mark.skipif(NODE is None, reason="Node.js is unavailable")
+def test_unattributed_usage_leads_the_summary_and_masked_csv_shares_the_page_numbers(
+    tmp_path: Path,
+) -> None:
+    prefix = NODE_HARNESS.split("const cube = {", 1)[0]
+    script = prefix.replace("__REPORT_DAILY_CHART_JS__", json.dumps(REPORT_DAILY_CHART_JS)).replace(
+        "__REPORT_FILTER_JS__", json.dumps(REPORT_FILTER_JS)
+    )
+    script += r"""
+const cube = {
+  dates: ['2026-10-01', '2026-10-02'],
+  agents: [{id: 'codex', name: 'Codex'}],
+  models: [{name: 'free', cost_known: true}],
+  projects: ['unknown', 'tiny', 'big'],
+  rows: [[0, 0, 0, 0, 900, 0, 0, 0, 0, 1], [0, 0, 0, 1, 100, 0, 0, 0, 0, 1],
+    [1, 0, 0, 2, 950, 0, 0, 0, 0, 1]],
+};
+const env = makeEnvironment(cube);
+shareConfig.unattributedProjects = 'No project';
+run(env);
+const {summarizeRange, buildCsv} = window.usageReportFilter;
+const top = (from, to) => {
+  const {name, tokens} = summarizeRange(from, to).topProject; return [name, tokens];
+};
+assert.deepEqual(top('2026-10-01', '2026-10-01'), ['No project', 900]);
+assert.deepEqual(top('2026-10-01', '2026-10-02'), ['big', 950]);
+const numbers = {tiny: 'P7', big: 'P2', 'No project': 'P4'};
+assert.deepEqual(buildCsv(true, (name) => numbers[name]).split('\r\n').slice(1, 4)
+  .map((line) => line.split(',')[1]), ['P2', 'P7', 'P4']);
+"""
+    path = tmp_path / "unattributed.cjs"
+    path.write_text(script, encoding="utf-8")
+    result = subprocess.run(
+        [NODE or "node", str(path)], check=False, capture_output=True, text=True, encoding="utf-8"
+    )
+    assert result.returncode == 0, result.stderr

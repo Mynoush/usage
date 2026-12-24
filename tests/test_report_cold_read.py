@@ -12,7 +12,6 @@ from analyzer import reporter
 from analyzer.reporter import DailyTrendPoint
 from ui import html_report
 from ui.report_daily_chart import nice_ticks
-from ui.report_ledger import format_pct
 
 
 @pytest.fixture(autouse=True)
@@ -45,29 +44,24 @@ def test_summary_names_last_complete_week() -> None:
 
 
 @pytest.mark.parametrize(
-    "start,days,partial",
+    "start,days,partial,drawn",
     [
-        (date(2026, 8, 1), 9, True),
-        (date(2026, 8, 3), 14, False),
-        (date(2026, 8, 1), 1, True),
+        (date(2026, 8, 1), 16, True, True),
+        (date(2026, 8, 3), 14, False, True),
+        (date(2026, 8, 1), 9, True, False),
+        (date(2026, 8, 1), 1, True, False),
     ],
 )
-def test_partial_week_does_not_drive_next_delta(start: date, days: int, partial: bool) -> None:
+def test_partial_week_does_not_drive_next_delta(
+    start: date, days: int, partial: bool, drawn: bool
+) -> None:
     result = html_report._trend_ascii(daily(start, days), "en", start + timedelta(days=days - 1))
+    if not drawn:
+        assert result == ""
+        return
     assert ("only" in result) is partial
-    if days > 7:
-        second = result.split('class="trend-row weekly-column')[2].split('class="trend-summary"')[0]
-        assert ('class="delta flat"></span>' in second) is partial
-        if partial:
-            assert "Fewer than two complete weeks" in result
-
-
-@pytest.mark.parametrize(
-    "value,expected",
-    [(0.001, "<0.1%"), (0.099, "<0.1%"), (0.1, "about 0.1%"), (0, "about 0.0%"), (None, "—")],
-)
-def test_quota_small_values(value: float | None, expected: str) -> None:
-    assert format_pct(value, "en") == expected
+    second = result.split('class="trend-row weekly-column')[2].split('class="trend-summary"')[0]
+    assert ('class="delta flat"></span>' in second) is partial
 
 
 @pytest.mark.parametrize(
@@ -157,29 +151,6 @@ def test_history_scope_requires_earlier_nonzero_totals() -> None:
     assert "data-history-note" not in html_report._date_filter(data, "en")
 
 
-def test_dispatch_ledger_follows_fixed_group_note() -> None:
-    from tests.test_html_report_snapshot import _full_report_data
-
-    data: Any = _full_report_data()
-    data["dispatch_ledger"] = {
-        "rows": [
-            {
-                "date": "2026-10-16",
-                "project": "sample",
-                "title": "dispatch",
-                "dispatch_count": 1,
-                "claude_pct": 0.01,
-                "codex_pct": 0.01,
-                "agy_groups": {},
-                "codex_reset": False,
-            }
-        ]
-    }
-    result = html_report.generate_html(data, language="en")
-    assert result.index('class="fixed-group-note"') < result.index("dispatch-ledger-section")
-    assert "&lt;0.1%" in result
-
-
 @pytest.mark.parametrize("lang", ["zh-TW", "en", "zh-CN", "ja", "ko"])
 def test_cold_read_labels_and_active_day_definition(lang: str) -> None:
     from tests.test_html_report_snapshot import _full_report_data
@@ -194,25 +165,11 @@ def test_cold_read_labels_and_active_day_definition(lang: str) -> None:
         "wrapped_books_hint",
     ):
         assert html_report._t(lang, key) in result
-    hint = html_report._t(lang, "kpi_active_hint")
-    assert f"<i>{hint}</i>" in result
-    assert f'"kpiActiveHint": "{hint}"' in result
-    assert "shareConfig.kpiActiveHint" in result
-    data.pop("cube")
-    assert html_report._summary_cards(data, lang)[2][2] == hint
-
-
-@pytest.mark.parametrize("codex,agy", [(0, 0), (3, 0), (0, 4), (3, 4)])
-def test_ledger_without_quota_shares_omits_unowned_counts(codex: int, agy: int) -> None:
-    from ui.report_ledger import render_ledger
-
-    assert (
-        render_ledger(
-            {"dispatch_ledger": {"rows": [], "unowned_codex": codex, "unowned_agy": agy}},
-            "zh-TW",
-        )
-        == ""
-    )
+    idle = data["summary"]["total_days"] - data["summary"]["active_days"]
+    hint = html_report._t(lang, "kpi_idle_days", days=idle)
+    assert idle > 0 and f"<i>{hint}</i>" in result
+    data["summary"]["active_days"] = data["summary"]["total_days"]
+    assert html_report._summary_cards(data, lang)[2][3] == html_report._t(lang, "kpi_every_day")
 
 
 def test_history_scope_starts_at_first_usage_row_not_activity_day() -> None:

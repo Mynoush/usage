@@ -13,9 +13,8 @@ import zstandard
 from adapters import agy, rate_limits
 from adapters.types import UsageEntry
 from analyzer import dispatch_ledger as ledger
+from analyzer import session_titles
 from loaders import agy_loader, agy_quota_probe, cache_quarantine, codex_loader
-from ui import html_report
-from ui.report_ledger import render_ledger
 
 NOW = datetime(2026, 9, 26, 12, tzinfo=UTC)
 A = "11111111-1111-1111-1111-111111111111"
@@ -33,7 +32,7 @@ def paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path, 
     monkeypatch.setattr(agy_loader, "AGY_SESSIONS_DIR", agy)
     monkeypatch.setattr(agy_quota_probe, "CACHE_PATH", tmp_path / ".usage" / "agy-quota.json")
     monkeypatch.setattr(cache_quarantine, "QUARANTINE_DIR", tmp_path / ".usage" / "quarantine")
-    monkeypatch.setattr(ledger, "resolve_project_name", lambda cwd: "test-project")
+    monkeypatch.setattr(ledger, "resolve_conversation_project", lambda cwd, *_args: "test-project")
     ledger._file_cache.clear()
     ledger._codex_cache.clear()
     return claude, codex, agy
@@ -329,31 +328,6 @@ def test_agy_quota_skips_group_without_reported_weekly(
     assert "antigravity:GEMINI MODELS" not in ledger.load_windows()
 
 
-def test_top_session_renders_weekly_quota_after_tokens() -> None:
-    row = {
-        "start_time": "2026-09-26 12:00",
-        "project": "work",
-        "model": "gpt-test",
-        "duration_min": 1,
-        "tokens": 100,
-        "weekly_quota_pct": 0.4,
-        "cost": 0.01,
-    }
-    rendered = html_report._render_session_section({"top_sessions": [row]}, "zh-TW")
-    assert rendered.index("約佔週額度") < rendered.index("API 等值")
-    assert rendered.index("100") < rendered.index("約 0.4%") < rendered.index("$0.0100")
-
-
-def test_no_dispatch_omits_entire_html_section(paths: tuple[Path, Path, Path]) -> None:
-    data = {"dispatch_ledger": ledger.build_ledger({}, NOW)}
-    assert render_ledger(data, "zh-TW") == ""
-    from tests.test_html_report_snapshot import _full_report_data
-
-    report = _full_report_data()
-    report.update(data)
-    assert "dispatch-ledger-section" not in html_report.generate_html(report, language="zh-TW")
-
-
 @pytest.mark.parametrize(
     ("session", "total", "used", "reset_delta", "expected"),
     [
@@ -376,8 +350,8 @@ def test_session_title_falls_back_to_first_user_text(tmp_path: Path) -> None:
     path.write_text(
         json.dumps({"type": "user", "message": {"content": "  幫我整理派工帳本  "}}) + "\n"
     )
-    assert ledger._session_title(path) == "幫我整理派工帳本"
-    assert ledger._session_title(tmp_path / "missing.jsonl") == ""
+    assert session_titles.session_title(path) == "幫我整理派工帳本"
+    assert session_titles.session_title(tmp_path / "missing.jsonl") == ""
 
 
 def test_session_title_skips_command_wrappers(tmp_path: Path) -> None:
@@ -392,9 +366,9 @@ def test_session_title_skips_command_wrappers(tmp_path: Path) -> None:
         {"type": "user", "message": {"content": [{"type": "text", "text": "<Task> 修報表"}]}},
     ]
     path.write_text("".join(json.dumps(line) + "\n" for line in lines))
-    assert ledger._session_title(path) == "<Task> 修報表"
+    assert session_titles.session_title(path) == "<Task> 修報表"
     path.write_text("".join(json.dumps(line) + "\n" for line in lines[:3]))
-    assert ledger._session_title(path) == ""
+    assert session_titles.session_title(path) == ""
 
 
 def test_muse_weekly_session_estimate_reads_only_snapshot(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -455,26 +429,10 @@ def test_agy_groups_remain_separate_across_children(paths: tuple[Path, Path, Pat
     data = ledger.build_ledger(estimates, NOW, resets)
     assert data["rows"][0]["agy_groups"] == {"GEMINI MODELS": 60, "CLAUDE AND GPT MODELS": 40}
     assert data["rows"][0]["total_pct"] == 100
-    rendered = render_ledger({"dispatch_ledger": data}, "zh-TW")
-    assert rendered.index("Gemini") < rendered.index("Claude/GPT")
-    assert "約 40%" in rendered and "約 60%" in rendered
 
 
-@pytest.mark.parametrize(
-    ("lang", "label"),
-    [
-        ("zh-TW", "最近 7 天的派工都在額度重置前，算在上週。"),
-        (
-            "en",
-            "All dispatched work in the last 7 days came before the quota reset, "
-            "so it counts toward last week.",
-        ),
-    ],
-)
 @pytest.mark.parametrize("agent", ["codex", "claude-code", "antigravity"])
-def test_pre_window_usage_renders_reset(
-    paths: tuple[Path, Path, Path], agent: str, lang: str, label: str
-) -> None:
+def test_pre_window_usage_is_marked_reset(paths: tuple[Path, Path, Path], agent: str) -> None:
     claude, codex, agy = paths
     is_agy = agent == "antigravity"
     _claude(claude, A, "agy -p task" if is_agy else "codex exec task")
@@ -496,13 +454,6 @@ def test_pre_window_usage_renders_reset(
     row = data["rows"][0]
     tool = {"claude-code": "claude", "codex": "codex", "antigravity": "agy"}[agent]
     assert row.get(f"{tool}_reset") is True
-    rendered = render_ledger({"dispatch_ledger": data}, lang)
-    if agent == "codex":
-        assert label in rendered
-        assert "Codex</h3>" in rendered
-        assert "Task A" not in rendered
-    else:
-        assert rendered == ""
 
 
 def test_child_without_usage_or_window_stays_dash(paths: tuple[Path, Path, Path]) -> None:
@@ -513,7 +464,6 @@ def test_child_without_usage_or_window_stays_dash(paths: tuple[Path, Path, Path]
     data = ledger.build_ledger(estimates, NOW, resets)
     assert data["rows"][0]["codex_pct"] is None
     assert data["rows"][0]["codex_reset"] is False
-    assert render_ledger({"dispatch_ledger": data}, "zh-TW") == ""
 
 
 def test_project_uses_resolver(
@@ -523,15 +473,15 @@ def test_project_uses_resolver(
     cwd = "/work/election-desk/戰情室"
     _claude(claude, A, "codex exec task", cwd=cwd)
     _codex(codex, "child", cwd=cwd)
-    seen: list[str] = []
+    seen: list[tuple[str | Path, Path, Path | None]] = []
 
-    def resolve(value: str) -> str:
-        seen.append(value)
+    def resolve(value: str | Path, jsonl_path: Path, projects_dir: Path | None) -> str:
+        seen.append((value, jsonl_path, projects_dir))
         return "election-desk"
 
-    monkeypatch.setattr(ledger, "resolve_project_name", resolve)
+    monkeypatch.setattr(ledger, "resolve_conversation_project", resolve)
     data = ledger.build_ledger({}, NOW)
-    assert seen == [cwd]
+    assert seen == [(cwd, claude / "projects" / "project" / f"{A}.jsonl", claude / "projects")]
     assert data["rows"][0]["project"] == "election-desk"
 
 
@@ -551,77 +501,7 @@ def _row(index: int, codex: float | None = None, **groups: float) -> ledger.Ledg
     }
 
 
-def test_blocks_sort_and_roll_up_each_quota_independently() -> None:
-    rows = [_row(i, float(i), **{"GEMINI 4 ARGON": float(2 * (9 - i))}) for i in range(1, 9)]
-    blocks = ledger.ledger_blocks(rows, {"codex": 40, "antigravity:GEMINI 4 ARGON": 50})
-    assert [b["quota"] for b in blocks] == ["antigravity:GEMINI 4 ARGON", "codex"]
-    assert [r["dispatch_count"] for r, _ in blocks[0]["conversations"]] == [1, 2, 3, 4, 5]
-    assert [r["dispatch_count"] for r, _ in blocks[1]["conversations"]] == [8, 7, 6, 5, 4]
-    assert blocks[0]["more_count"] == blocks[1]["more_count"] == 3
-    assert blocks[0]["more_pct"] == 12
-    assert blocks[1]["more_pct"] == 6
-    assert blocks[1]["other_pct"] == 4
-    rendered = render_ledger({"dispatch_ledger": {"rows": rows, "used_pct": {"codex": 40}}}, "en")
-    assert rendered.count("3 more dispatching conversations") == 2
-    assert '3 more dispatching conversations</span><span class="pct">about 6%</span>' in rendered
-    assert '3 more dispatching conversations</span><span class="pct">about 12%</span>' in rendered
-    assert rendered.index("Argon") < rendered.index("Codex ·")
-    assert rendered.count('class="rank-line"') == 13
-    assert rendered.count('class="trend-bar"') == 13
-    assert "width:100.00%;background:var(--chart-purple)" in rendered
-    assert "width:50.00%;background:var(--chart-orange)" in rendered
-    assert "width:25.00%;background:var(--muted)" in rendered
-
-
-@pytest.mark.parametrize(
-    ("used", "expected"), [(None, None), (10.49, None), (10.5, 0.5), (9, None), (15, 5)]
-)
-def test_other_is_current_used_minus_all_dispatches(
-    used: float | None, expected: float | None
-) -> None:
-    usage = {} if used is None else {"codex": used}
-    rows = [_row(1, 10)]
-    assert ledger.ledger_blocks(rows, usage)[0]["other_pct"] == expected
-    rendered = render_ledger({"dispatch_ledger": {"rows": rows, "used_pct": usage}}, "en")
-    assert ("Other (your own use, or no dispatch record found)" in rendered) == (
-        expected is not None
-    )
-
-
-def test_reset_block_last_and_never_has_other() -> None:
-    row = _row(1, **{"GEMINI MODELS": 20})
-    row["codex_reset"] = True
-    blocks = ledger.ledger_blocks([row], {"codex": 1})
-    assert [block["quota"] for block in blocks] == ["antigravity:GEMINI MODELS", "codex"]
-    rendered = render_ledger(
-        {"dispatch_ledger": {"rows": [row], "used_pct": {"codex": 1}}}, "zh-TW"
-    )
-    assert "Codex · 本週已用 1%" in rendered
-    assert "其他（" not in rendered
-
-
-@pytest.mark.parametrize(
-    ("group", "short"),
-    [
-        ("GEMINI MODELS", "Gemini"),
-        ("CLAUDE AND GPT MODELS", "Claude/GPT"),
-        ("GEMINI 4 ARGON", "Argon"),
-        ("<model & group>", "&lt;model &amp; group&gt;"),
-    ],
-)
-def test_names_and_masked_text_are_escaped(group: str, short: str) -> None:
-    row = _row(2, **{group: 0.01})
-    rendered = render_ledger(
-        {"dispatch_ledger": {"rows": [row], "used_pct": {f"antigravity:{group}": 96.7}}}, "zh-TW"
-    )
-    assert f'<h3 class="ledger-quota">{short} · 本週已用 97%</h3>' in rendered
-    assert "<span data-mask>&lt;task 2&gt;</span>" in rendered
-    assert "<span data-mask>client&lt;portal&gt;</span> · 派工 2 次" in rendered
-    assert "&lt;0.1%" in rendered
-    assert "<task" not in rendered
-
-
-def test_only_displayed_titles_are_read_from_all_owned_conversations(
+def test_titles_are_read_only_for_the_largest_conversations(
     paths: tuple[Path, Path, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     claude, codex, agy = paths
@@ -633,7 +513,7 @@ def test_only_displayed_titles_are_read_from_all_owned_conversations(
         _codex(codex, f"child-{i}", when=when)
         estimates[("codex", f"child-{i}", "codex")] = float(20 - i)
         estimates[("claude-code", owner, "claude-code")] = float(100 - i)
-    # The last owner lies outside the old top 15 and leads a different quota.
+    # The oldest owner comes first once its Antigravity work is counted.
     _agy(agy, "agy-child")
     monkeypatch.setattr(
         ledger,
@@ -643,41 +523,56 @@ def test_only_displayed_titles_are_read_from_all_owned_conversations(
         ],
     )
     estimates[("claude-code", "owner-19", "claude-code")] = 0
-    estimates[("antigravity", "agy-child", "antigravity:GEMINI MODELS")] = 50
+    estimates[("antigravity", "agy-child", "antigravity:GEMINI MODELS")] = 500
     calls: list[str] = []
 
     def title(path: Path) -> str:
         calls.append(path.stem)
         return path.stem
 
-    monkeypatch.setattr(ledger, "_session_title", title)
+    monkeypatch.setattr(session_titles, "session_title", title)
     data = ledger.build_ledger(estimates, NOW)
     assert len(data["rows"]) == 20
-    assert set(calls) == {"owner-0", "owner-1", "owner-2", "owner-3", "owner-4", "owner-19"}
-    assert len(calls) == 6
-    assert "owner-19" in render_ledger({"dispatch_ledger": data}, "en")
+    assert calls == ["owner-19", *(f"owner-{i}" for i in range(14))]
+    assert data["rows"][0]["title"] == "owner-19"
 
 
-def test_untitled_conversation_renders_without_leading_separator() -> None:
-    row: ledger.LedgerRow = {
-        "date": "2026-09-26",
-        "project": "work",
-        "title": "",
-        "dispatch_count": 1,
-        "claude_pct": None,
-        "codex_pct": 30.0,
-        "agy_groups": {},
-        "claude_reset": False,
-        "codex_reset": False,
-        "agy_reset": False,
-        "total_pct": 30.0,
-    }
-    data: ledger.LedgerData = {
-        "rows": [row],
-        "unowned_codex": 0,
-        "unowned_agy": 0,
-        "used_pct": {"codex": 50.0},
-    }
-    rendered = render_ledger({"dispatch_ledger": data}, "zh-TW")
-    assert '<span class="ledger-meta"><span data-mask>work</span> · 派工 1 次</span>' in rendered
-    assert "<span data-mask></span>" not in rendered
+def test_build_ledger_attributes_subfolder_dispatch_to_conversation_start_project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from usage_common import project_resolver
+
+    claude = tmp_path / ".claude"
+    codex = tmp_path / ".codex" / "sessions"
+    agy = tmp_path / ".gemini" / "conversations"
+    monkeypatch.setattr(ledger, "claude_config_dirs", lambda: [claude])
+    monkeypatch.setattr(codex_loader, "SESSIONS_DIR", codex)
+    monkeypatch.setattr(agy_loader, "AGY_SESSIONS_DIR", agy)
+    ledger._file_cache.clear()
+    ledger._codex_cache.clear()
+
+    start_dir = tmp_path / "Developer" / "LINE"
+    sub_dir = start_dir / "v16"
+    sub_dir.mkdir(parents=True)
+    encoded = project_resolver._encode(str(start_dir))
+    log_path = claude / "projects" / encoded / f"{A}.jsonl"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    block = {"type": "tool_use", "name": "Bash", "input": {"command": "codex exec work"}}
+    log_path.write_text(
+        json.dumps(
+            {
+                "type": "assistant",
+                "timestamp": NOW.isoformat(),
+                "cwd": str(sub_dir),
+                "message": {"content": [block]},
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    os.utime(log_path, (NOW.timestamp(), NOW.timestamp()))
+    _codex(codex, "child", cwd=str(sub_dir))
+
+    data = ledger.build_ledger({("codex", "child", "codex"): 1}, NOW)
+
+    assert data["rows"][0]["project"] == "LINE"

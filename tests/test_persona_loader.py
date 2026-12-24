@@ -16,7 +16,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from analyzer import persona_loader, reporter
+from analyzer import persona_loader, report_habits_cache, reporter
 from loaders.jsonl_utils import iter_jsonl_dicts
 from usage_common import project_resolver
 
@@ -227,6 +227,7 @@ def test_report_profile_matches_full_profile(
 
     assert report.hour_histogram == full.hour_histogram
     assert report.recent_titles == full.recent_titles
+    assert report.titles_by_session == full.titles_by_session
     if days_back <= 0:
         assert sum(report.hour_histogram) == 4
         assert report.recent_titles == ["Future message", "At cutoff", "Alias session"]
@@ -247,7 +248,7 @@ def test_report_profile_matches_full_profile(
         )  # The older message in b.jsonl still counts separately.
 
 
-def test_report_profile_reads_each_jsonl_once_and_caches_until_reset_or_ttl(
+def test_report_profile_reads_only_changed_jsonl_files(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     projects = tmp_path / "projects"
@@ -270,11 +271,92 @@ def test_report_profile_reads_each_jsonl_once_and_caches_until_reset_or_ttl(
     assert read.call_count == 2
     persona_loader._reset_cache()
     assert persona_loader.load_report_profile(7) == first
-    assert read.call_count == 4
     clock.return_value += persona_loader._CACHE_TTL_SECONDS
     assert persona_loader.load_report_profile(7) == first
-    assert read.call_count == 6
+    assert read.call_count == 2
+
+    _write_jsonl(paths[0], [_row(timestamp=datetime.now(UTC))] * 2)
+    persona_loader._reset_cache()
+    assert sum(persona_loader.load_report_profile(7).hour_histogram) == 3
+    assert [call.args[0] for call in read.call_args_list[2:]] == [paths[0]]
     indexes.assert_not_called()
+
+
+def test_report_profile_from_disk_cache_matches_a_fresh_read(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    now = datetime(2026, 6, 15, 12, 7, 30, tzinfo=UTC)
+
+    class FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz: tzinfo | None = None) -> Self:
+            return cls.fromtimestamp(now.timestamp(), tz)
+
+    projects = tmp_path / "projects"
+    monkeypatch.setattr(persona_loader, "_claude_projects_dirs", lambda: [projects])
+    monkeypatch.setattr(persona_loader, "datetime", FrozenDatetime)
+    path = projects / "a" / "a.jsonl"
+    cutoff = now - timedelta(days=7)
+    _write_jsonl(
+        path,
+        [
+            _title_row("old", "Old"),
+            _row(timestamp=cutoff - timedelta(seconds=1), session_id="old"),
+            _row(timestamp=cutoff + timedelta(seconds=1), session_id="new"),
+            _title_row("new", "New"),
+        ],
+    )
+    os.utime(path, (now.timestamp(), now.timestamp()))
+
+    # The 7-day cutoff splits a 15-minute slot, so the count has to come from the file itself.
+    for _ in range(2):
+        persona_loader._reset_cache()
+        weekly = persona_loader.load_report_profile(7)
+        assert sum(weekly.hour_histogram) == 1
+        assert weekly.hour_histogram[(cutoff + timedelta(seconds=1)).astimezone().hour] == 1
+        assert weekly.recent_titles == ["New"]
+        assert weekly.titles_by_session == {"old": "Old", "new": "New"}
+        assert sum(persona_loader.load_report_profile(30).hour_histogram) == 2
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "{broken",
+        '{"schema_version": 1, "files": []}',
+        '{"schema_version": 1, "files": {"PATH": {"mtime": 1, "size": 1, "slots": []}}}',
+        '{"schema_version": 1, "files": {"PATH": {"unknown": 1}}}',
+    ],
+)
+def test_report_profile_survives_a_bad_disk_cache(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, content: str
+) -> None:
+    projects = tmp_path / "projects"
+    monkeypatch.setattr(persona_loader, "_claude_projects_dirs", lambda: [projects])
+    path = projects / "a" / "a.jsonl"
+    _write_jsonl(path, [_row(timestamp=datetime.now(UTC))])
+    cache = report_habits_cache.HABITS_CACHE_PATH
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    cache.write_text(content.replace("PATH", path.as_posix()), encoding="utf-8")
+
+    assert sum(persona_loader.load_report_profile(7).hour_histogram) == 1
+    assert list(report_habits_cache.load()) == [str(path)]
+
+
+def test_report_profile_drops_deleted_logs_from_the_disk_cache(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    projects = tmp_path / "projects"
+    monkeypatch.setattr(persona_loader, "_claude_projects_dirs", lambda: [projects])
+    paths = [projects / "a" / "a.jsonl", projects / "b" / "b.jsonl"]
+    for path in paths:
+        _write_jsonl(path, [_row(timestamp=datetime.now(UTC))])
+    persona_loader.load_report_profile(7)
+    paths[0].unlink()
+    persona_loader._reset_cache()
+
+    assert sum(persona_loader.load_report_profile(7).hour_histogram) == 1
+    assert list(report_habits_cache.load()) == [str(paths[1])]
 
 
 def test_report_profile_cache_is_independent_and_keeps_each_period(
@@ -314,15 +396,16 @@ def test_report_profile_is_empty_without_logs(
 def test_reporter_uses_report_profile_and_copies_fields(
     monkeypatch: pytest.MonkeyPatch, period: str, days: int
 ) -> None:
-    profile = persona_loader.ReportProfile(list(range(24)), ["Title"])
+    profile = persona_loader.ReportProfile(list(range(24)), ["Title"], {"s": "Title"})
     load = Mock(return_value=profile)
     monkeypatch.setattr(persona_loader, "load_report_profile", load)
     full_load = Mock(side_effect=AssertionError("report must not load full profile"))
     monkeypatch.setattr(persona_loader, "load_profile", full_load)
 
-    result = reporter._load_persona_for_period(period)
+    result, titles = reporter._load_persona_for_period(period)
 
     assert result == {"hour_histogram": profile.hour_histogram, "recent_titles": ["Title"]}
+    assert titles == {"s": "Title"}
     assert result["hour_histogram"] is not profile.hour_histogram
     assert result["recent_titles"] is not profile.recent_titles
     load.assert_called_once_with(days)
@@ -332,7 +415,7 @@ def test_reporter_uses_report_profile_and_copies_fields(
 def test_reporter_returns_none_when_report_profile_fails(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(persona_loader, "load_report_profile", Mock(side_effect=OSError("log")))
 
-    assert reporter._load_persona_for_period("last7") is None
+    assert reporter._load_persona_for_period("last7") == (None, {})
 
 
 def test_empty_directory_returns_empty_profile(
@@ -767,3 +850,24 @@ def test_one_pass_stats_are_empty_below_comparison_thresholds(
     )
 
     assert persona_loader.load_profile().one_pass is None
+
+
+def test_top_projects_uses_conversation_start_folder_across_subfolders_and_subagents(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    projects_dir = tmp_path / "projects"
+    start_dir = tmp_path / "Developer" / "LINE"
+    sub_dir = start_dir / "v16"
+    sub_dir.mkdir(parents=True)
+    encoded = project_resolver._encode(str(start_dir))
+    monkeypatch.setattr(persona_loader, "_claude_projects_dirs", lambda: [projects_dir])
+    now = datetime.now(UTC)
+    _write_jsonl(
+        projects_dir / encoded / "sess-1" / "subagents" / "agent-1.jsonl",
+        [_row(timestamp=now, session_id="sess-1", cwd=str(sub_dir))],
+    )
+
+    profile = persona_loader.load_profile()
+
+    assert profile.top_projects == [("LINE", 1)]

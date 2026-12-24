@@ -29,7 +29,7 @@
 - **讀你機器上本來就有的資料：** Claude Code、Codex、Grok CLI、Muse Code 的 token 與花費讀自本機紀錄檔。Antigravity 額度先問 CLI（命令列工具），查不到就問這台電腦上正在執行的桌面 App，最後才用 CLI 存下的登入身分向 Google 官方端點查。這些查詢都不呼叫模型。Muse 額度則先執行不呼叫模型的 `muse usage --json`（Muse 1.4.13 起支援），讀不到才退回在空資料夾用 `muse exec` 在背景送一次小模型呼叫。
 - **token 浪費前先提醒：** Claude Code 狀態列會在對話窗快膨脹、提示快取快冷掉時提醒你。Claude 或 Codex 故障時會跳警示橫幅。
 - **Claude Code 裡的小幫手：** 側邊面板、讀一次就懂的回覆、開新對話自動接回進度、看額度規劃任務。全部可選。
-- **報表與 25 款主題：** token 趨勢與花費的 HTML 報表，還有 25 款面板主題可以挑。
+- **報表與 26 款主題：** token 趨勢與花費的 HTML 報表，還有 26 款面板主題可以挑。
 
 ## 安裝
 
@@ -88,7 +88,7 @@ uvx usage-cli
 ### 畫面上
 
 - **選單列監控：** 額度常駐選單列，快用完時轉紅提醒。點開能看 Session、每週與各專案用量。macOS 選單列最多顯示 Session 用量最高的三家，依 Claude → Codex → Antigravity → Grok → Muse 排列；面板仍顯示全部。額度用完後，選單列與狀態列改顯示距離恢復的倒數。
-- **額度條一眼看懂：** 每個額度都寫出倒數和重置時刻（「重置於 2小時 15分鐘後」、13:40）。額度條上的細線代表時間過了多少，額度條超過細線，就是用得比時間快。那家 AI 在忙時，額度條會一明一暗。
+- **額度條一眼看懂：** 每個額度都寫出倒數和重置時刻（「重置於 2小時 15分鐘後」、13:40）。額度條上的細線代表時間過了多少，額度條超過細線，就是用得比時間快。那家 AI 在忙時，額度條會一明一暗，有些面板則會播自己的動畫。
 - **Antigravity 卡片：** 預設顯示 Gemini 額度池。點標題旁的「Gemini ⇄」標籤，可以在 Gemini 和 Claude / GPT 之間切換。卡片會記住你的選擇。兩個額度池各有每週和 5 小時額度。
 - **Grok CLI 卡片：** 讀 Grok CLI 寫在本機的除錯紀錄，算出每週額度百分比。它的 token 也會算進花費與專案總計。
 - **Muse Code 卡片：** 顯示 5 小時（Session）與每週額度、重置倒數。除了世界盃 2026，每款主題都有，支援選單列項目，以及可選的快用完、已用完與已恢復通知。沒裝 Muse 就自動隱藏。token 與花費仍計入今日花費、專案總計、報表與 CLI。
@@ -133,7 +133,7 @@ uvx usage-cli
 - **額度感知模式（macOS／Windows）：** 5 小時額度超過 80%、90%、95%，或週額度超過 95% 時，Claude Code 會收到一行字，寫著還剩多少、幾點重置。Claude Code、Codex、Antigravity、Muse 的額度都看，每一級在同一個對話只說一次；提醒過的額度重置時，也會告訴 Claude 一次。每份額度、每個模型組各自獨立，用完的那份只影響會用到它的工作。Claude Code／Claude API 或 Codex API 官方服務出狀況或恢復時，也會通知 Claude，每次狀態變更在同一對話只說一次。每個對話開始時，也會給 Claude 一份各家額度的簡短總覽。用 `/login` 切換帳號後，也會告訴 Claude 一次：先前的 Claude Code 額度提醒已不適用。最近七天內出現的新模型與 Antigravity 額度池，也會在每個對話告訴 Claude 一次，並說明價目表是否已收錄。
 - **5 小時自動開始計時：** Claude 用 Haiku、Antigravity 用 Gemini 4 Hydrogen Low、Codex 用最省成本的模型。用掉的額度小到可以忽略。Claude 與 Codex 的這則訊息不會觸發你自己設的 hook，也不會出現在 `claude --resume` 與 `codex resume` 的清單裡。
 - **面板：** 點到別的 App 也不會消失，要再點一次選單列圖示或按 Esc 才關。額度卡排序在所有包含額度卡的主題間共用（除 World Cup 2026 之外），重開也會記住。
-- **HTML 報表：** 「最近在做什麼」一區列出 Claude Code 為你近期對話取的名字，隱藏專案名稱時這些標題也一併遮蔽。
+- **HTML 報表：** 看得到哪些對話用掉最多每週額度，用的是 Claude Code 幫對話取的名字。隱藏專案名稱時，這些標題也會一起遮住。
 - **AI 工具版本更新：** 未審核的更新顯示官方原文，保留完整歷史。
 - **版本變更：** 更新後第一次開啟，會用你的介面語言顯示這版改了什麼，只顯示一次；新安裝不顯示。
 
@@ -172,14 +172,14 @@ uvx usage-cli
 
 ## 主題展示
 
-內建 **25 款可切換的視覺主題**，可直接在 UI 中切換：
+內建 **26 款可切換的視覺主題**，可直接在 UI 中切換：
 
 <p align="center">
   <img src="gallery.png" alt="聖誕夜主題 · 鳳凰主題 · World Cup 2026 主題 · 手繪筆記主題" />
 </p>
 
 <details>
-<summary>看另外 21 款主題</summary>
+<summary>看另外 22 款主題</summary>
 
 <p align="center">
   <img src="classic.png" width="24%" align="top" alt="Classic 主題" />
@@ -203,6 +203,7 @@ uvx usage-cli
   <img src="firefly_forest.png" width="24%" align="top" alt="螢火森林主題" />
   <img src="sun_moon_lake.png" width="24%" align="top" alt="日月潭主題" />
   <img src="sky_lanterns.png" width="24%" align="top" alt="平溪天燈主題" />
+  <img src="shoji.png" width="24%" align="top" alt="和室紙門主題" />
 </p>
 
 </details>
@@ -230,7 +231,7 @@ uvx usage-cli
 
 ## Windows 支援
 
-Windows 可完整使用核心功能：系統匣 UI（與 macOS 相同的 25 款主題）、Claude Code 狀態列 hook 與 Codex 記錄解析都原生支援。系統匣 UI 需要 Microsoft Edge WebView2 Runtime；Windows 10 與 11 通常已內建。
+Windows 可完整使用核心功能：系統匣 UI（與 macOS 相同的 26 款主題）、Claude Code 狀態列 hook 與 Codex 記錄解析都原生支援。系統匣 UI 需要 Microsoft Edge WebView2 Runtime；Windows 10 與 11 通常已內建。
 
 <details>
 <summary>系統匣圖示、工作列標籤與其他差異</summary>
@@ -265,7 +266,7 @@ Windows 可完整使用核心功能：系統匣 UI（與 macOS 相同的 25 款�
 - **Claude 桌面版：** 沒裝 Claude Code CLI、也沒設定狀態列時，保持 Claude 桌面版開啟，`usage` 會讀它的本機額度歷史。不需要 Cookie、登入權杖或 API 呼叫。重置時間只在本機快取能確認時才顯示，不推測。
 - **Antigravity** 需要連網，而且只有你真的使用它才會發生。額度先用 `agy -p /usage` 查詢，這個指令不呼叫模型。CLI 無法使用或查不到時，usage 會向正在執行的 Antigravity 桌面 App 查詢，只連這台電腦的 `127.0.0.1`。如果還是查不到，usage 才用 CLI 登入時存下的 OAuth 憑證連到 Google 官方額度端點。依 CLI 版本不同，憑證讀自 macOS Keychain、Windows 認證管理員或本機 token 檔。`usage` 只讀取這個憑證而不寫回，任何刷新後的 access token 也只留在記憶體中；這個呼叫本身讀取額度資訊。
 - **Muse 額度：** Muse 本機沒有額度檔。`usage` 會先執行不呼叫模型的 `muse usage --json`（Muse 1.4.13 起支援），把回傳額度存到 `~/.usage/muse_quota.json`；讀不到才退回在空資料夾用 Muse 自己的登入執行 `muse exec`（帶 `--no-session-log`），這會連到 Muse 送一次小模型呼叫，用掉一點 Muse 額度。裝了 Muse 且有對話時會取得第一份快照。快照超過 5 分鐘後，最多每 5 分鐘重跑一次 `muse usage --json`；只有快照超過 30 分鐘、又有更新的 Muse 對話，才可能退回 `muse exec`。`muse exec` 失敗後至少等 30 分鐘，還要有新的 Muse 用量才重試。`muse usage --json` 回報帳號沒有訂閱額度時，`usage` 會刪掉快照，額度卡隨之消失。可在「隱藏區塊」關掉 Muse 額度卡。
-- **Codex 額度與額度重置：** 有裝 Codex CLI 時，`usage` 最多每 30 分鐘（或你按「立即更新」時）啟動一次 `codex app-server`，向它查你目前的額度和額度重置（`account/rateLimits/read`），由它從你的 Codex 帳號讀回。這份額度包含你在其他電腦和網頁上的用量。不呼叫模型、不耗額度。結果存在 `~/.usage/codex_reset_credits.json`。
+- **Codex 額度與額度重置：** 有裝 Codex CLI 時，`usage` 最多每 30 分鐘（或你按「立即更新」、開報告時）啟動一次 `codex app-server`，向它查你目前的額度和額度重置（`account/rateLimits/read`），由它從你的 Codex 帳號讀回。這份額度包含你在其他電腦和網頁上的用量。不呼叫模型、不耗額度。結果存在 `~/.usage/codex_reset_credits.json`。
 - **其他背景連網：** 用來標示故障的 Claude 與 Codex 公開狀態頁、估算成本用的公開價格表（斷網會用內建預設），以及偶爾檢查 GitHub 版本更新。
 - **新手模式**只有你打開才會連網：它透過你自己的 Claude Code 登入，把 Claude Code 最新一則回答送給 Claude Haiku 挑名詞。為了挑這輪的重點，Haiku 也會收到這輪改動的程式碼片段（最多 4,000 字元），以及 Claude 這輪跑的非唯讀指令（最多 1,500 字元）。Claude 有改檔或跑了這類指令時，也會送出你這輪的要求（最多 6,000 字元）。指令失敗時，會送出一行錯誤訊息（最多 200 字元），每輪最多兩則。你的名詞、重點紀錄和 Haiku 用量存在 `~/.usage/glossary.json`。
 - **長期紀錄**：Claude Code 預設會刪掉 30 天前的對話紀錄。app 開著時，`usage` 每 6 小時把每日總量存進 `~/.usage/usage_snapshot.json` 和 `~/.usage/year_ledger.json`，報表才看得到更早的日子。這些檔只存在本機。換電腦時，記得把整個 `~/.usage/` 資料夾一起搬過去。
